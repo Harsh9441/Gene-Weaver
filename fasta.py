@@ -1955,6 +1955,211 @@ def run_search_pipeline(genome, guides, config, backend="auto", runs=5, warmup=1
     return rec, hits, saved
 
 
+TARGET_SPEEDUP = 100.0
+BENCHMARK_TARGET_SPEEDUP = TARGET_SPEEDUP
+GPU_BENCHMARK_TARGET = TARGET_SPEEDUP
+
+
+@dataclass(frozen=True)
+class BenchmarkOptions:
+    genome: str | None = None
+    guides: str | None = None
+    parser: str = "auto"
+    config: str = "C2"
+    backend: str = "auto"
+    scheme: str = "multi"
+    runs: int = 5
+    warmup: int = 1
+    threads: int = 128
+    chunk_size: int | None = None
+    scale: float = 0.0001
+    chroms: str = "chr21,chr22"
+    n_guides: int = 10
+    seed: int = SEED
+    out_dir: str = "benchmark_results"
+    target_speedup: float = TARGET_SPEEDUP
+    no_oracle: bool = False
+
+
+def benchmark_options(**kw):
+    allowed = {field.name for field in BenchmarkOptions.__dataclass_fields__.values()}
+    unknown = set(kw) - allowed
+    if unknown:
+        raise ValueError(f"unknown benchmark option: {sorted(unknown)[0]}")
+    opts = BenchmarkOptions(**kw)
+    if opts.runs < 1 or opts.warmup < 0:
+        raise ValueError("need runs >= 1 and warmup >= 0")
+    if opts.target_speedup <= 0:
+        raise ValueError("target speedup must be positive")
+    return opts
+
+
+def benchmark_gpu_cpu(genome, guides, config="C2", backend="auto", runs=5, warmup=1,
+                      threads=128, chunk_size=None, scheme="multi", truth=None,
+                      genome_id="G-mock", guide_set="S-mock", genome_sha=None,
+                      load_s=None, out_dir="benchmark_results", target_speedup=TARGET_SPEEDUP,
+                      progress=None, no_oracle=False):
+    """Time the packed CPU baseline and the selected GPU/CPU-emulator search on identical inputs."""
+    if config not in CONFIGS:
+        raise ValueError(f"unknown benchmark configuration: {config}")
+    cfg = CONFIGS[config]
+    if cfg["db"] or cfg["rb"]:
+        raise ValueError(f"{config} has bulges; benchmark search is mismatch-only")
+    if runs < 1 or warmup < 0:
+        raise ValueError("need runs >= 1 and warmup >= 0")
+
+    cpu = run_baseline(
+        genome, guides, config, "packed", runs, warmup, genome_id,
+        guide_set, truth, load_s, genome_sha,
+    )
+    gpu, hits, gpu_saved = run_search_pipeline(
+        genome, guides, config, backend, runs, warmup, truth, chunk_size,
+        threads, genome_id, guide_set, genome_sha, load_s, progress,
+        scheme, out_dir,
+    )
+    cpu_hits = packed_search(genome, guides, cfg)
+    oracle_ok = True
+    if not no_oracle:
+        oracle_ok = normalize(hits) == normalize(oracle_search(genome, guides, cfg))
+    exact_cpu_ok = normalize(hits) == normalize(cpu_hits)
+
+    cpu_seconds = float(cpu["median_search_s"])
+    gpu_seconds = float(gpu["median_search_s"])
+    speedup = cpu_seconds / gpu_seconds if gpu_seconds > 0 else None
+    target_met = speedup is not None and speedup >= float(target_speedup)
+    selected_backend = gpu["backend"]
+    claim = (
+        "NOT a GPU speed measurement: this run used the CPU emulator"
+        if selected_backend == "emulated"
+        else ("GPU target benchmark" if selected_backend == "gpu"
+              else "GPU or emulator benchmark")
+    )
+
+    result = {
+        "title": "GeneWeaver GPU vs CPU benchmark",
+        "rules_version": RULES_VERSION,
+        "created": datetime.datetime.now().isoformat(timespec="seconds"),
+        "backend": selected_backend,
+        "scheme": scheme,
+        "config": config,
+        "genome": cpu["genome"],
+        "genome_sha256": cpu["genome_sha256"],
+        "genome_bp": cpu["genome_bp"],
+        "n_guides": len(guides),
+        "target_speedup": float(target_speedup),
+        "target": float(target_speedup),
+        "cpu": cpu,
+        "gpu": gpu,
+        "gpu_record": gpu,
+        "cpu_median_s": cpu_seconds,
+        "gpu_median_s": gpu_seconds,
+        "speedup": speedup,
+        "target_met": target_met,
+        "meets_100x": target_met,
+        "correct": exact_cpu_ok and oracle_ok,
+        "verification": {
+            "matches_cpu_baseline": exact_cpu_ok,
+            "matches_cpu_oracle": oracle_ok,
+        },
+        "claim": claim,
+        "saved_gpu": gpu_saved,
+    }
+    return result
+
+
+# Descriptive aliases for callers and test discovery.
+compare_gpu_cpu = benchmark_gpu_cpu
+benchmark_cpu_vs_gpu = benchmark_gpu_cpu
+gpu_cpu_benchmark = benchmark_gpu_cpu
+
+
+def run_benchmark(opts, progress=None):
+    """Run a Day 11 benchmark from BenchmarkOptions."""
+    if isinstance(opts, dict):
+        opts = benchmark_options(**opts)
+    truth = None
+    load_s = None
+    genome_sha = None
+    if opts.genome:
+        t0 = time.perf_counter()
+        genome = read_genome(opts.genome, opts.parser)
+        load_s = round(time.perf_counter() - t0, 4)
+        genome_sha = sha256(opts.genome)
+        genome_id = os.path.basename(opts.genome)
+        guides = read_guides_any(opts.guides, opts.parser) if opts.guides else make_guides(
+            genome, opts.n_guides, opts.seed)
+        guide_set = os.path.basename(opts.guides) if opts.guides else f"random-{len(guides)}"
+    else:
+        chroms = [x.strip() for x in opts.chroms.split(",") if x.strip()] or None
+        mock = generate_mock(scale=opts.scale, chroms=chroms, seed=opts.seed,
+                             n_guides=opts.n_guides)
+        genome = {name: seq.decode() for name, seq in mock["genome"].items()}
+        guides = mock["guides"]
+        truth = mock["truth"]
+        genome_id, guide_set = "G-mock", "S-mock"
+        genome_sha = genome_digest(genome)
+    selected = gpu_backend(opts.backend)
+    result = benchmark_gpu_cpu(
+        genome, guides, opts.config, selected, opts.runs, opts.warmup,
+        opts.threads, opts.chunk_size, opts.scheme, truth, genome_id,
+        guide_set, genome_sha, load_s, opts.out_dir, opts.target_speedup,
+        progress, opts.no_oracle,
+    )
+    result["saved"] = save_benchmark(result, opts.out_dir)
+    return result
+
+
+def save_benchmark(result, out_dir="benchmark_results"):
+    os.makedirs(out_dir, exist_ok=True)
+    name = ("gpu_cpu_benchmark_" + str(result["genome_sha256"])[:8] + "_" +
+            str(result["config"]) + ".json")
+    path = os.path.join(out_dir, name)
+    with open(path, "w") as fh:
+        json.dump(result, fh, indent=2)
+    md_path = os.path.join(out_dir, name[:-5] + ".md")
+    with open(md_path, "w") as fh:
+        fh.write(format_benchmark_markdown(result))
+    return {"json": path, "markdown": md_path}
+
+
+def format_benchmark(result):
+    speed = "n/a" if result["speedup"] is None else f"{result['speedup']:.2f}x"
+    target = f"{result['target_speedup']:.0f}x"
+    status = "ACHIEVED" if result["target_met"] else "NOT ACHIEVED"
+    lines = [
+        "GeneWeaver GPU vs CPU benchmark",
+        f"backend     : {result['backend']}",
+        f"CPU median  : {result['cpu']['median_search_s']:.6f} s",
+        f"GPU median  : {result['gpu']['median_search_s']:.6f} s",
+        f"speedup     : {speed}",
+        f"{target} target: {status}",
+        f"correct     : {'yes' if result['correct'] else 'no'}",
+        result["claim"],
+    ]
+    return "\n".join(lines)
+
+
+format_benchmark_report = format_benchmark
+
+
+def format_benchmark_markdown(result):
+    status = "ACHIEVED" if result["target_met"] else "NOT ACHIEVED"
+    return "\n".join([
+        "# GeneWeaver GPU vs CPU benchmark",
+        "",
+        f"- Backend: `{result['backend']}`",
+        f"- CPU median: `{result['cpu']['median_search_s']:.6f} s`",
+        f"- GPU median: `{result['gpu']['median_search_s']:.6f} s`",
+        f"- Speedup: `{result['speedup']:.2f}x`" if result["speedup"] is not None
+            else "- Speedup: `n/a`",
+        f"- Target ({result['target_speedup']:.0f}x): **{status}**",
+        f"- Correct: **{'yes' if result['correct'] else 'no'}**",
+        "",
+        "> " + result["claim"],
+        "",
+    ])
+
+
 def replay(text):
     screen, row, i = [""], 0, 0
     while i < len(text):
@@ -3134,6 +3339,26 @@ def main(argv=None):
                           help="print pipeline stages as plain lines instead of a live redraw")
     pipeline.add_argument("--no-oracle", action="store_true",
                           help="skip the CPU oracle even for small genomes")
+    bm = sub.add_parser("benchmark", help="Day 11: compare GPU search with the packed CPU baseline")
+    bm.add_argument("--genome", help="genome FASTA; omitted uses a mock genome")
+    bm.add_argument("--guides", help="guide FASTA/TSV; omitted guides are generated")
+    bm.add_argument("--config", default="C2", choices=sorted(CONFIGS))
+    bm.add_argument("--backend", default="auto", choices=["auto", "gpu", "emulated"])
+    bm.add_argument("--scheme", default="multi", choices=list(SCHEMES))
+    bm.add_argument("--threads", type=int, default=128)
+    bm.add_argument("--chunk-size", type=int)
+    bm.add_argument("--runs", type=int, default=5)
+    bm.add_argument("--warmup", type=int, default=1)
+    bm.add_argument("--scale", type=float, default=0.0001)
+    bm.add_argument("--chroms", default="chr21,chr22")
+    bm.add_argument("--n-guides", type=int, default=10)
+    bm.add_argument("--seed", type=int, default=SEED)
+    bm.add_argument("--out-dir", default="benchmark_results")
+    bm.add_argument("--target", "--target-speedup", dest="target_speedup",
+                    type=float, default=TARGET_SPEEDUP)
+    bm.add_argument("--parser", default="auto", choices=["auto", "bio", "builtin"])
+    bm.add_argument("--no-oracle", action="store_true",
+                    help="skip the CPU oracle correctness check")
     tr = sub.add_parser("transfers", help="Day 7/8: compare matrix, compact and multi transfer schemes")
     tr.add_argument("--config", default="C2", choices=sorted(CONFIGS))
     tr.add_argument("--backend", default="auto", choices=["auto", "gpu", "emulated"])
@@ -3235,6 +3460,51 @@ def main(argv=None):
         except KeyboardInterrupt:
             print("\nstopped")
         return 0
+    if a.command == "benchmark":
+        try:
+            cfg = CONFIGS[a.config]
+            if cfg["db"] or cfg["rb"]:
+                print(f"ERROR: {a.config} has bulges; benchmark search is mismatch-only.")
+                return 2
+            if a.backend == "gpu" and not HAVE_NUMBA:
+                print("ERROR: GPU backend requested but CUDA/Numba is unavailable")
+                return 2
+            truth = None
+            load_s = None
+            genome_sha = None
+            if a.genome:
+                t0 = time.perf_counter()
+                genome = read_genome(a.genome, a.parser)
+                load_s = round(time.perf_counter() - t0, 4)
+                genome_sha = sha256(a.genome)
+                genome_id = os.path.basename(a.genome)
+                guides = read_guides_any(a.guides, a.parser) if a.guides else make_guides(
+                    genome, a.n_guides, a.seed)
+                guide_set = os.path.basename(a.guides) if a.guides else f"random-{len(guides)}"
+            else:
+                chroms = [x.strip() for x in a.chroms.split(",") if x.strip()] or None
+                mock = generate_mock(scale=a.scale, chroms=chroms, seed=a.seed,
+                                     n_guides=a.n_guides)
+                genome = {name: seq.decode() for name, seq in mock["genome"].items()}
+                guides = mock["guides"]
+                truth = mock["truth"]
+                genome_id, guide_set = "G-mock", "S-mock"
+                genome_sha = genome_digest(genome)
+            selected = gpu_backend(a.backend)
+            result = benchmark_gpu_cpu(
+                genome, guides, a.config, selected, a.runs, a.warmup,
+                a.threads, a.chunk_size, a.scheme, truth, genome_id,
+                guide_set, genome_sha, load_s, a.out_dir, a.target_speedup,
+                no_oracle=a.no_oracle,
+            )
+            saved = save_benchmark(result, a.out_dir)
+            print(format_benchmark(result))
+            print(f"saved       : {saved['json']}")
+            print(f"markdown    : {saved['markdown']}")
+            return 0
+        except (ValueError, RuntimeError, OSError) as e:
+            print("ERROR:", e)
+            return 2
     if a.command == "baseline":
         try:
             cfg = CONFIGS[a.config]
