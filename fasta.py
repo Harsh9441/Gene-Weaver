@@ -10,6 +10,7 @@
   python fasta.py baseline [--config C2] [--runs 5]                                          # Day 5: timed pure-Python baseline
   python fasta.py gpu [--backend auto|gpu|emulated] [--config C2] [--verify]                # Day 6: CUDA kernel
   python fasta.py pipeline [--genome genome.fa] [--guides guides.tsv] [--backend emulated]  # Day 10: QC -> chunks -> verified search
+  python fasta.py benchmark --sizes 20000,100000 --guide-counts 1,10                     # Day 11: scaling and target verdict
   python fasta.py tui [--backend auto|gpu|emulated] [--config C2] [--scheme matrix]         # Day 9/10: Textual search pipeline
   python fasta.py --debug baseline [--runs 5]                                                # verbose diagnostics
   python fasta.py baseline --debug [--runs 5]                                                # same, flag after command
@@ -1430,7 +1431,7 @@ def scan_codes(codes, guides, glen, masks, mm, backend="auto", threads=128):
         raise ValueError("codes and masks must be 1-D and guides must be 2-D")
     if guides.shape[1] != glen or glen < 1 or len(masks) < 1:
         raise ValueError("guide length and PAM masks must be non-empty and match")
-    selected = gpu_backend(backend)
+    selected = "emulated" if backend == "emulated" else gpu_backend(backend)
     n_pos = max(0, len(codes) - glen - len(masks) + 1)
     out = np.full((n_pos, len(guides)), 255, dtype=np.uint8)
     if n_pos == 0 or len(guides) == 0:
@@ -1680,7 +1681,7 @@ def gpu_search(genome, guides, cfg, chunk_size=None, backend="auto", threads=128
         raise ValueError("the CUDA kernel supports mismatch-only configurations")
     if not guides:
         return []
-    selected = gpu_backend(backend)
+    selected = "emulated" if backend == "emulated" else gpu_backend(backend)
     if chunk_size is None:
         chunk_size = auto_chunk_size(sum(len(seq) for seq in genome.values()))
     if chunk_size < 1:
@@ -1960,40 +1961,6 @@ BENCHMARK_TARGET_SPEEDUP = TARGET_SPEEDUP
 GPU_BENCHMARK_TARGET = TARGET_SPEEDUP
 
 
-@dataclass(frozen=True)
-class BenchmarkOptions:
-    genome: str | None = None
-    guides: str | None = None
-    parser: str = "auto"
-    config: str = "C2"
-    backend: str = "auto"
-    scheme: str = "multi"
-    runs: int = 5
-    warmup: int = 1
-    threads: int = 128
-    chunk_size: int | None = None
-    scale: float = 0.0001
-    chroms: str = "chr21,chr22"
-    n_guides: int = 10
-    seed: int = SEED
-    out_dir: str = "benchmark_results"
-    target_speedup: float = TARGET_SPEEDUP
-    no_oracle: bool = False
-
-
-def benchmark_options(**kw):
-    allowed = {field.name for field in BenchmarkOptions.__dataclass_fields__.values()}
-    unknown = set(kw) - allowed
-    if unknown:
-        raise ValueError(f"unknown benchmark option: {sorted(unknown)[0]}")
-    opts = BenchmarkOptions(**kw)
-    if opts.runs < 1 or opts.warmup < 0:
-        raise ValueError("need runs >= 1 and warmup >= 0")
-    if opts.target_speedup <= 0:
-        raise ValueError("target speedup must be positive")
-    return opts
-
-
 def benchmark_gpu_cpu(genome, guides, config="C2", backend="auto", runs=5, warmup=1,
                       threads=128, chunk_size=None, scheme="multi", truth=None,
                       genome_id="G-mock", guide_set="S-mock", genome_sha=None,
@@ -2073,42 +2040,6 @@ benchmark_cpu_vs_gpu = benchmark_gpu_cpu
 gpu_cpu_benchmark = benchmark_gpu_cpu
 
 
-def run_benchmark(opts, progress=None):
-    """Run a Day 11 benchmark from BenchmarkOptions."""
-    if isinstance(opts, dict):
-        opts = benchmark_options(**opts)
-    truth = None
-    load_s = None
-    genome_sha = None
-    if opts.genome:
-        t0 = time.perf_counter()
-        genome = read_genome(opts.genome, opts.parser)
-        load_s = round(time.perf_counter() - t0, 4)
-        genome_sha = sha256(opts.genome)
-        genome_id = os.path.basename(opts.genome)
-        guides = read_guides_any(opts.guides, opts.parser) if opts.guides else make_guides(
-            genome, opts.n_guides, opts.seed)
-        guide_set = os.path.basename(opts.guides) if opts.guides else f"random-{len(guides)}"
-    else:
-        chroms = [x.strip() for x in opts.chroms.split(",") if x.strip()] or None
-        mock = generate_mock(scale=opts.scale, chroms=chroms, seed=opts.seed,
-                             n_guides=opts.n_guides)
-        genome = {name: seq.decode() for name, seq in mock["genome"].items()}
-        guides = mock["guides"]
-        truth = mock["truth"]
-        genome_id, guide_set = "G-mock", "S-mock"
-        genome_sha = genome_digest(genome)
-    selected = gpu_backend(opts.backend)
-    result = benchmark_gpu_cpu(
-        genome, guides, opts.config, selected, opts.runs, opts.warmup,
-        opts.threads, opts.chunk_size, opts.scheme, truth, genome_id,
-        guide_set, genome_sha, load_s, opts.out_dir, opts.target_speedup,
-        progress, opts.no_oracle,
-    )
-    result["saved"] = save_benchmark(result, opts.out_dir)
-    return result
-
-
 def save_benchmark(result, out_dir="benchmark_results"):
     os.makedirs(out_dir, exist_ok=True)
     name = ("gpu_cpu_benchmark_" + str(result["genome_sha256"])[:8] + "_" +
@@ -2122,7 +2053,7 @@ def save_benchmark(result, out_dir="benchmark_results"):
     return {"json": path, "markdown": md_path}
 
 
-def format_benchmark(result):
+def format_gpu_cpu_benchmark(result):
     speed = "n/a" if result["speedup"] is None else f"{result['speedup']:.2f}x"
     target = f"{result['target_speedup']:.0f}x"
     status = "ACHIEVED" if result["target_met"] else "NOT ACHIEVED"
@@ -2139,7 +2070,7 @@ def format_benchmark(result):
     return "\n".join(lines)
 
 
-format_benchmark_report = format_benchmark
+format_benchmark_report = format_gpu_cpu_benchmark
 
 
 def format_benchmark_markdown(result):
@@ -3261,6 +3192,348 @@ def cmd_mockgenome(a):
     return rc
 
 
+HUMAN_GENOME_BP = 3_100_000_000
+MIN_BENCH_BP = 20_000
+
+
+@dataclass(frozen=True)
+class BenchmarkOptions:
+    sizes: tuple[int, ...] = (20_000, 100_000)
+    guide_counts: tuple[int, ...] = (1, 10)
+    genome: str | None = None
+    guides: str | None = None
+    parser: str = "auto"
+    config: str = "C2"
+    backend: str = "auto"
+    scheme: str = "multi"
+    runs: int = 5
+    warmup: int = 1
+    threads: int = 128
+    chunk_size: int | None = None
+    seed: int = SEED
+    out_dir: str = "benchmark_results"
+    target: float = TARGET_SPEEDUP
+
+
+def _int_list(value, name):
+    if isinstance(value, str):
+        pieces = value.split(",")
+    else:
+        try:
+            pieces = list(value)
+        except TypeError as exc:
+            raise ValueError(f"{name} must be a comma-separated list of integers") from exc
+    try:
+        result = [int(str(piece).strip()) for piece in pieces if str(piece).strip()]
+    except (TypeError, ValueError) as exc:
+        option = f"--{name.replace('_', '-')}"
+        raise ValueError(f"{option} must contain only integers") from exc
+    if not result:
+        raise ValueError(f"{name} must contain at least one integer")
+    return result
+
+
+def benchmark_options(**kw):
+    allowed = {field.name for field in BenchmarkOptions.__dataclass_fields__.values()}
+    unknown = set(kw) - allowed
+    if unknown:
+        raise ValueError(f"unknown benchmark option: {sorted(unknown)[0]}")
+    values = dict(kw)
+    if "sizes" in values:
+        values["sizes"] = tuple(_int_list(values["sizes"], "sizes"))
+    if "guide_counts" in values:
+        values["guide_counts"] = tuple(_int_list(values["guide_counts"], "guide-counts"))
+    opts = BenchmarkOptions(**values)
+    if opts.config not in CONFIGS or CONFIGS[opts.config]["db"] or CONFIGS[opts.config]["rb"]:
+        raise ValueError("benchmark supports mismatch-only configurations (C1, C2, C3, C6)")
+    if opts.backend not in ("auto", "gpu", "emulated"):
+        raise ValueError("backend must be auto, gpu, or emulated")
+    if opts.scheme not in SCHEMES:
+        raise ValueError(f"scheme must be one of {', '.join(SCHEMES)}")
+    if opts.runs < 1 or opts.warmup < 0:
+        raise ValueError("need runs >= 1 and warmup >= 0")
+    if opts.target <= 0:
+        raise ValueError("target must be positive")
+    if opts.threads < 1 or (opts.chunk_size is not None and opts.chunk_size < 1):
+        raise ValueError("threads and chunk size must be positive")
+    if not opts.genome and any(size < MIN_BENCH_BP for size in opts.sizes):
+        raise ValueError(f"mock genome sizes must be at least {MIN_BENCH_BP:,} bp")
+    if any(count < 1 for count in opts.guide_counts):
+        raise ValueError("guide counts must be positive")
+    return opts
+
+
+def classify_speedup(baseline_s, gpu_s, target=TARGET_SPEEDUP, valid=True):
+    base = summarize_times(list(baseline_s))
+    gpu = summarize_times(list(gpu_s))
+
+    def ratio(numerator, denominator):
+        if denominator == 0:
+            return float("inf") if numerator > 0 else float("inf")
+        return numerator / denominator
+
+    speedup = ratio(base["median"], gpu["median"])
+    low = ratio(base["q1"], gpu["q3"])
+    high = ratio(base["q3"], gpu["q1"])
+    if not valid:
+        verdict = "NOT MEASURED"
+    elif speedup >= target and low >= target:
+        verdict = "PASS"
+    elif speedup >= target:
+        verdict = "MARGINAL"
+    else:
+        verdict = "FAIL"
+    needed_factor = 0.0 if speedup == float("inf") else (target / speedup if speedup > 0 else float("inf"))
+    return {
+        "verdict": verdict, "speedup": speedup, "low": low, "high": high,
+        "needed_factor": needed_factor, "baseline_unstable": base["unstable"],
+        "gpu_unstable": gpu["unstable"],
+    }
+
+
+def project_human_genome(baseline_gps, target=TARGET_SPEEDUP, genome_bp=HUMAN_GENOME_BP, guides=1000):
+    if baseline_gps is None or baseline_gps <= 0:
+        return None
+    guide_positions = int(genome_bp) * 2 * int(guides)
+    baseline_seconds = guide_positions / float(baseline_gps)
+    return {
+        "guide_positions": guide_positions,
+        "baseline_seconds": baseline_seconds,
+        "target_seconds": baseline_seconds / float(target),
+        "required_gps": float(baseline_gps) * float(target),
+        "baseline_gps": float(baseline_gps),
+        "target": float(target),
+        "genome_bp": int(genome_bp),
+        "guides": int(guides),
+    }
+
+
+def _human_time(seconds):
+    seconds = float(seconds)
+    if seconds < 60:
+        return f"{seconds:.1f} s"
+    if seconds < 3600:
+        return f"{seconds / 60:.1f} min"
+    if seconds < 86400:
+        return f"{seconds / 3600:.1f} h"
+    return f"{seconds / 86400:.1f} days"
+
+
+def time_breakdown(stats):
+    if not stats:
+        return None
+    kernel = float(stats.get("kernel_s", 0))
+    upload = float(stats.get("h2d_s", 0))
+    download = float(stats.get("d2h_s", 0))
+    total = kernel + upload + download
+    if total <= 0:
+        return None
+    return {"kernel": kernel / total, "upload": upload / total, "download": download / total}
+
+
+def bench_inputs(genome_bp, n_guides, seed=SEED):
+    if genome_bp < MIN_BENCH_BP:
+        raise ValueError(f"benchmark genome must be at least {MIN_BENCH_BP:,} bp")
+    if n_guides < 1:
+        raise ValueError("guide count must be positive")
+    rng = random.Random(seed)
+    sequence = [rng.choice("ACGT") for _ in range(genome_bp)]
+    guides = []
+    spacer_len, pam = 20, "AGG"
+    for index in range(n_guides):
+        guide = "".join(rng.choice("ACGT") for _ in range(spacer_len))
+        start = 10 + index * (spacer_len + len(pam) + 10)
+        if start + spacer_len + len(pam) >= genome_bp:
+            start = genome_bp - spacer_len - len(pam) - 1
+        sequence[start:start + spacer_len + len(pam)] = guide + pam
+        guides.append((f"g{index}", guide))
+    return {"chr1": "".join(sequence)}, guides
+
+
+def benchmark_point(genome, guides, config="C2", scheme="multi", backend="auto",
+                    runs=5, warmup=1, target=TARGET_SPEEDUP, threads=128, chunk_size=None):
+    if config not in CONFIGS or CONFIGS[config]["db"] or CONFIGS[config]["rb"]:
+        raise ValueError("benchmark supports mismatch-only configurations")
+    if scheme not in SCHEMES:
+        raise ValueError(f"scheme must be one of {', '.join(SCHEMES)}")
+    if runs < 1 or warmup < 0:
+        raise ValueError("need runs >= 1 and warmup >= 0")
+    cfg = CONFIGS[config]
+    genome_bp = sum(len(seq) for seq in genome.values())
+    selected = gpu_backend(backend)
+    baseline_times, baseline_hits = time_runs(lambda: packed_search(genome, guides, cfg), runs, warmup)
+    transfer_stats = TransferStats()
+
+    def search():
+        return gpu_search(
+            genome, guides, cfg, chunk_size, selected, threads,
+            scheme=scheme, stats=transfer_stats,
+        )
+
+    cold_start = time.perf_counter()
+    search()
+    cold_start = time.perf_counter() - cold_start
+    for _ in range(max(0, warmup - 1)):
+        search()
+    gpu_times, hits = time_runs(search, runs=runs, warmup=0)
+
+    correct = normalize(hits) == normalize(baseline_hits)
+    speed = classify_speedup(baseline_times, gpu_times, target,
+                             valid=(selected == "gpu" and correct))
+    baseline_median = statistics.median(baseline_times)
+    gpu_median = statistics.median(gpu_times)
+    stats_dict = transfer_stats.as_dict()
+    return {
+        "genome_bp": genome_bp, "n_guides": len(guides), "config": config,
+        "scheme": scheme, "backend": selected, "hits": len(hits), "correct": correct,
+        "speedup": speed["speedup"], "low": speed["low"], "high": speed["high"],
+        "verdict": speed["verdict"], "needed_factor": speed["needed_factor"],
+        "baseline_unstable": speed["baseline_unstable"], "gpu_unstable": speed["gpu_unstable"],
+        "baseline": {
+            "runs_s": baseline_times, "median_s": baseline_median,
+            "gps": gps(len(guides), genome_bp, baseline_median),
+        },
+        "gpu": {
+            "runs_s": gpu_times, "median_s": gpu_median,
+            "gps": gps(len(guides), genome_bp, gpu_median),
+            "cold_start_s": cold_start, "breakdown": time_breakdown(stats_dict),
+            "transfers": stats_dict,
+        },
+    }
+
+
+def run_benchmark(opts, progress=None):
+    if isinstance(opts, dict):
+        opts = benchmark_options(**opts)
+    if opts.genome:
+        genome = read_genome(opts.genome, opts.parser)
+        guide_source = read_guides_any(opts.guides, opts.parser) if opts.guides else None
+        sizes = [sum(len(seq) for seq in genome.values())]
+    else:
+        genome = None
+        guide_source = None
+        sizes = list(opts.sizes)
+
+    points = []
+    labels = []
+    for size in sizes:
+        max_guides = max(opts.guide_counts)
+        if genome is None:
+            point_genome, all_guides = bench_inputs(size, max_guides, opts.seed)
+        else:
+            point_genome = genome
+            all_guides = guide_source or make_guides(genome, max_guides, opts.seed)
+        for guide_count in opts.guide_counts:
+            guides = all_guides[:guide_count]
+            label = f"{size // 1000}kb x {guide_count}" if genome is None else f"genome x {guide_count}"
+            labels.append(label)
+            if progress is not None:
+                progress.start(label)
+            point = benchmark_point(
+                point_genome, guides, opts.config, opts.scheme, opts.backend,
+                opts.runs, opts.warmup, opts.target, opts.threads, opts.chunk_size,
+            )
+            point["label"] = label
+            points.append(point)
+            if progress is not None:
+                progress.finish(label, True, point["verdict"])
+                progress._stage(label)["status"] = "ok"
+
+    headline = max(points, key=lambda p: (p["genome_bp"], p["n_guides"]))
+    best = max(points, key=lambda p: p["speedup"])
+    correct = all(point["correct"] for point in points)
+    measured = all(point["backend"] == "gpu" and point["correct"] for point in points)
+    verdict = headline["verdict"] if correct else "NOT MEASURED"
+    if not correct:
+        verdict = "NOT MEASURED"
+    notes = []
+    if not correct:
+        notes.append("WRONG HITS: GPU search produced different hits from the packed baseline.")
+    if not measured:
+        notes.append("NO GPU WAS USED for every point; emulated runs are correctness checks, not GPU measurements.")
+    projection = project_human_genome(
+        headline["baseline"]["gps"], opts.target, HUMAN_GENOME_BP, 1000,
+    )
+    report = {
+        "title": "GeneWeaver GPU benchmark",
+        "backend": "gpu" if measured else headline["backend"],
+        "target": opts.target,
+        "points": points, "headline": headline, "best": best,
+        "speedup": headline["speedup"], "verdict": verdict,
+        "correct": correct, "measured": measured, "projection": projection,
+        "notes": notes,
+    }
+    if opts.out_dir:
+        write_benchmark_report(report, os.path.join(opts.out_dir, "benchmark_report"))
+    return report
+
+
+def format_benchmark(report):
+    lines = [
+        "GeneWeaver GPU benchmark",
+        "size x guides",
+    ]
+    for point in report["points"]:
+        speed = point["speedup"]
+        speed_text = "inf" if speed == float("inf") else f"{speed:.2f}x"
+        lines.append(f"{point['label']} {point['verdict']:<12} {speed_text}")
+    headline = report["headline"]
+    lines.extend([
+        f"headline    : {headline['label']} ({headline['verdict']})",
+        f"target      : {report['target']:.0f}x faster",
+        "what the target needs",
+    ])
+    projection = report["projection"]
+    if projection:
+        lines.append(
+            f"the GPU search must sustain {projection['required_gps']:.3g} guide-positions/s "
+            f"for the {projection['target']:.0f}x target"
+        )
+    lines.append(f"human-genome projection: {_human_time(projection['target_seconds']) if projection else 'n/a'}")
+    lines.append(f"cold start  : {_human_time(headline['gpu']['cold_start_s'])}")
+    if report["verdict"] == "FAIL":
+        lines.append(f"more speed still needed: {headline['needed_factor']:.2f}x")
+    lines.append(f"verdict {report['verdict']}")
+    lines.extend(f"note: {note}" for note in report["notes"])
+    return "\n".join(lines)
+
+
+def _benchmark_markdown(report):
+    measurement = "MEASURED ON A GPU" if report["measured"] else "NOT A GPU MEASUREMENT"
+    lines = [
+        "# GeneWeaver GPU benchmark",
+        "",
+        f"> {measurement}",
+        "",
+        "## Scaling sweep",
+        "",
+        "| Genome bp | Guides | Verdict | Speedup |",
+        "|---:|---:|:---|---:|",
+    ]
+    for point in report["points"]:
+        speed = "inf" if point["speedup"] == float("inf") else f"{point['speedup']:.2f}x"
+        lines.append(f"| {point['genome_bp']:,} | {point['n_guides']} | {point['verdict']} | {speed} |")
+    lines.extend(["", "## What the target needs", ""])
+    projection = report["projection"]
+    if projection:
+        lines.append(f"Required throughput: {projection['required_gps']:.3g} guide-positions/s.")
+        lines.append(f"Projected target time: {_human_time(projection['target_seconds'])}.")
+    lines.extend(["", "## Notes", ""])
+    lines.extend(f"- {note}" for note in report["notes"])
+    return "\n".join(lines) + "\n"
+
+
+def write_benchmark_report(report, path_prefix):
+    parent = os.path.dirname(os.path.abspath(path_prefix))
+    os.makedirs(parent, exist_ok=True)
+    json_path, markdown_path = path_prefix + ".json", path_prefix + ".md"
+    with open(json_path, "w") as fh:
+        json.dump(report, fh, indent=2, allow_nan=True)
+    with open(markdown_path, "w") as fh:
+        fh.write(_benchmark_markdown(report))
+    return json_path, markdown_path
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(
         description="GeneWeaver Week 1: Day 1 setup + benchmark rules, Day 2 mock human genome generator",
@@ -3359,6 +3632,11 @@ def main(argv=None):
     bm.add_argument("--parser", default="auto", choices=["auto", "bio", "builtin"])
     bm.add_argument("--no-oracle", action="store_true",
                     help="skip the CPU oracle correctness check")
+    bm.add_argument("--sizes", help="comma-separated mock genome sizes in bp for a scaling sweep")
+    bm.add_argument("--guide-counts", help="comma-separated guide counts for a scaling sweep")
+    bm.add_argument("--plain", action="store_true", help="print benchmark progress without terminal redraw")
+    bm.add_argument("--require-target", action="store_true",
+                    help="exit with status 1 unless the speedup target is demonstrated")
     tr = sub.add_parser("transfers", help="Day 7/8: compare matrix, compact and multi transfer schemes")
     tr.add_argument("--config", default="C2", choices=sorted(CONFIGS))
     tr.add_argument("--backend", default="auto", choices=["auto", "gpu", "emulated"])
@@ -3461,7 +3739,43 @@ def main(argv=None):
             print("\nstopped")
         return 0
     if a.command == "benchmark":
+        if a.sizes is not None or a.guide_counts is not None:
+            try:
+                sizes = _int_list(a.sizes or "20000,100000", "sizes")
+                guide_counts = _int_list(a.guide_counts or "1,10", "guide-counts")
+                opts = benchmark_options(
+                    sizes=sizes, guide_counts=guide_counts, genome=a.genome, guides=a.guides,
+                    parser=a.parser, config=a.config, backend=a.backend, scheme=a.scheme,
+                    runs=a.runs, warmup=a.warmup, threads=a.threads, chunk_size=a.chunk_size,
+                    seed=a.seed, out_dir=a.out_dir, target=a.target_speedup,
+                )
+                if a.backend == "gpu" and not HAVE_NUMBA:
+                    raise RuntimeError("GPU backend requested but CUDA/Numba is unavailable")
+                labels = [
+                    f"{size // 1000}kb x {count}" if not a.genome else f"genome x {count}"
+                    for size in ([sum(len(seq) for seq in read_genome(a.genome, a.parser).values())]
+                                 if a.genome else opts.sizes)
+                    for count in opts.guide_counts
+                ]
+                dash = Dashboard(
+                    "GeneWeaver GPU benchmark", labels, out=sys.stdout,
+                    ansi=(False if a.plain else sys.stdout.isatty()),
+                )
+                report = run_benchmark(opts, dash)
+                dash.close()
+                print(format_benchmark(report))
+                if not report["correct"]:
+                    return 1
+                if a.require_target and report["verdict"] != "PASS":
+                    print(f"target not demonstrated: verdict {report['verdict']}")
+                    return 1
+                return 0
+            except (ValueError, RuntimeError, OSError) as e:
+                print("ERROR:", e)
+                return 2
         try:
+            if a.target_speedup <= 0:
+                raise ValueError("target must be positive")
             cfg = CONFIGS[a.config]
             if cfg["db"] or cfg["rb"]:
                 print(f"ERROR: {a.config} has bulges; benchmark search is mismatch-only.")
@@ -3498,7 +3812,7 @@ def main(argv=None):
                 no_oracle=a.no_oracle,
             )
             saved = save_benchmark(result, a.out_dir)
-            print(format_benchmark(result))
+            print(format_benchmark_report(result))
             print(f"saved       : {saved['json']}")
             print(f"markdown    : {saved['markdown']}")
             return 0
