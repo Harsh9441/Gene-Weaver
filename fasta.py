@@ -1,4 +1,4 @@
-"""GeneWeaver Week 1 - Day 1: setup + benchmark rules.  Day 2: mock human genome generator.  Day 3: Biopython parsing.  Day 4: chunking with border overlap.  Day 5: pure-Python baseline + timing.
+"""GeneWeaver Week 1 - Day 1: setup + benchmark rules.  Day 2: mock human genome generator.  Day 3: Biopython parsing.  Day 4: chunking with border overlap.  Day 5: pure-Python baseline + timing.  Day 12: VRAM-bounded GPU tiles.
 
   python fasta.py selftest                                   # all tests
   python fasta.py rules [--out BENCHMARK_RULES.md]           # Day 1: the benchmark rules
@@ -8,10 +8,11 @@
   python fasta.py chunks genome.fa --chunk-size 1000000 --config C4 [--guides g.fa --verify]   # Day 4
   python fasta.py animate [--delay 0.45] [--plain]                                           # Day 4 animation
   python fasta.py baseline [--config C2] [--runs 5]                                          # Day 5: timed pure-Python baseline
-  python fasta.py gpu [--backend auto|gpu|emulated] [--config C2] [--verify]                # Day 6: CUDA kernel
+  python fasta.py gpu [--backend auto|gpu|emulated] [--config C2] [--verify]                # Day 6/12: CUDA kernel, VRAM-bounded tiles
   python fasta.py pipeline [--genome genome.fa] [--guides guides.tsv] [--backend emulated]  # Day 10: QC -> chunks -> verified search
   python fasta.py benchmark --sizes 20000,100000 --guide-counts 1,10                     # Day 11: scaling and target verdict
   python fasta.py tui [--backend auto|gpu|emulated] [--config C2] [--scheme matrix]         # Day 9/10: Textual search pipeline
+  python fasta.py dask-compare --genome genome.fa --devices 0,1                            # Day 13: compare one vs two GPUs
   python fasta.py --debug baseline [--runs 5]                                                # verbose diagnostics
   python fasta.py baseline --debug [--runs 5]                                                # same, flag after command
   GENEWEAVER_DEBUG=1 python fasta.py selftest                                                # enable diagnostics via environment
@@ -1455,6 +1456,46 @@ def auto_chunk_size(genome_bp):
     return max(10_000, min(1_000_000, 100_000_000 // genome_bp))
 
 
+GPU_MEMORY_SAFETY_FRACTION = 0.60
+GPU_MEMORY_FALLBACK_BUDGET = 256 * 1024 * 1024
+
+
+def _available_gpu_memory_bytes():
+    if not HAVE_NUMBA:
+        return None
+    try:
+        free_bytes, _ = cuda.current_context().get_memory_info()
+    except (AttributeError, OSError, RuntimeError):
+        return None
+    return int(free_bytes)
+
+
+def _gpu_chunk_plan(chunk_size, guide_groups, overlap, scheme, hit_capacity, budget_bytes,
+                    guide_batch):
+    """Bound each read tile, including worst-case multi-kernel hit rows, to the device budget."""
+    largest_group = max(len(group) for group in guide_groups.values())
+    if scheme == "matrix":
+        fixed_bytes = 2048 + max(len(group) * len(group[0][1]) for group in guide_groups.values())
+        bytes_per_base = 1 + largest_group
+        read_limit = (budget_bytes - fixed_bytes) // bytes_per_base
+        owned_limit = read_limit - 2 * overlap
+        if owned_limit < 1:
+            raise ValueError("GPU memory budget is too small for one search tile")
+        return min(chunk_size, owned_limit), guide_batch
+
+    desired_batch = min(guide_batch or largest_group, largest_group)
+    for batch_size in range(desired_batch, 0, -1):
+        fixed_bytes = 2048 + 16 * hit_capacity + 4 + batch_size * 8
+        bytes_per_base = 1 + 32 * batch_size
+        read_limit = (budget_bytes - fixed_bytes) // bytes_per_base
+        owned_limit = read_limit - 2 * overlap
+        if owned_limit >= chunk_size:
+            return chunk_size, batch_size
+        if batch_size == 1 and owned_limit >= 1:
+            return owned_limit, 1
+    raise ValueError("GPU memory budget is too small for one search tile")
+
+
 def _decode_codes(codes):
     alphabet = "ACGTN"
     return "".join(alphabet[int(base)] for base in codes)
@@ -1670,7 +1711,8 @@ def device_to_host(device_array, stream=0):
 
 
 def gpu_search(genome, guides, cfg, chunk_size=None, backend="auto", threads=128, progress=None,
-               scheme="matrix", stats=None, hit_capacity=64, guide_batch=0):
+               scheme="matrix", stats=None, hit_capacity=64, guide_batch=0,
+               memory_budget_bytes=None):
     """Search all guides on both strands, batching guides with the same length."""
     _require_numpy()
     if scheme not in SCHEMES:
@@ -1703,6 +1745,19 @@ def gpu_search(genome, guides, cfg, chunk_size=None, backend="auto", threads=128
     }
     masks = pam_masks_for(cfg["pam"])
     overlap = required_overlap(cfg, max(guides_by_len))
+    if memory_budget_bytes is None and selected == "gpu":
+        free_bytes = _available_gpu_memory_bytes()
+        memory_budget_bytes = (
+            int(free_bytes * GPU_MEMORY_SAFETY_FRACTION)
+            if free_bytes is not None else GPU_MEMORY_FALLBACK_BUDGET
+        )
+    if memory_budget_bytes is not None:
+        if not isinstance(memory_budget_bytes, int) or memory_budget_bytes < 1:
+            raise ValueError("GPU memory budget must be a positive number of bytes")
+        chunk_size, guide_batch = _gpu_chunk_plan(
+            chunk_size, guides_by_len, overlap, scheme, hit_capacity,
+            memory_budget_bytes, guide_batch,
+        )
     chunk_plans = [(chrom, seq, plan_chunks(len(seq), chunk_size, overlap))
                    for chrom, seq in genome.items()]
     total_chunks = sum(len(plan) for _, _, plan in chunk_plans)
@@ -1770,6 +1825,7 @@ def gpu_search(genome, guides, cfg, chunk_size=None, backend="auto", threads=128
                         count = int(sess.get(d_count, 1)[0])
                         if count > hit_capacity:
                             tracked.alloc(np.dtype(np.int32).itemsize * count * 4)
+                            del d_hits, d_count
                             d_hits = sess.alloc((count, 4), np.int32)
                             d_count = sess.alloc((1,), np.int32)
                             sess.launch(multi_kernel, blocks, threads,
@@ -3637,6 +3693,22 @@ def main(argv=None):
     bm.add_argument("--plain", action="store_true", help="print benchmark progress without terminal redraw")
     bm.add_argument("--require-target", action="store_true",
                     help="exit with status 1 unless the speedup target is demonstrated")
+    d13 = sub.add_parser(
+        "dask-compare",
+        help="Day 13: balance genome tiles over two Dask-CUDA workers and compare exact hits",
+    )
+    d13.add_argument("--genome", required=True, help="genome FASTA file")
+    d13.add_argument("--guides", help="guide FASTA/TSV; generated from the genome if omitted")
+    d13.add_argument("--config", default="C2", choices=sorted(CONFIGS))
+    d13.add_argument("--devices", default="0,1", help="two distinct CUDA device ids")
+    d13.add_argument("--chunk-size", type=int, help="owned bases per tile (chosen automatically by default)")
+    d13.add_argument("--scheme", default="multi", choices=list(SCHEMES))
+    d13.add_argument("--threads", type=int, default=128)
+    d13.add_argument("--hit-capacity", type=int, default=64)
+    d13.add_argument("--n-guides", type=int, default=10)
+    d13.add_argument("--seed", type=int, default=SEED)
+    d13.add_argument("--parser", default="auto", choices=["auto", "bio", "builtin"])
+    d13.add_argument("--out", default="results/day13_dask_comparison.json")
     tr = sub.add_parser("transfers", help="Day 7/8: compare matrix, compact and multi transfer schemes")
     tr.add_argument("--config", default="C2", choices=sorted(CONFIGS))
     tr.add_argument("--backend", default="auto", choices=["auto", "gpu", "emulated"])
@@ -3885,6 +3957,37 @@ def main(argv=None):
         print(format_pipeline(result))
         return 0 if result["ok"] else (1 if any(s["status"] == "failed" for s in result["stages"])
                                         else 2)
+    if a.command == "dask-compare":
+        try:
+            cfg = CONFIGS[a.config]
+            if cfg["db"] or cfg["rb"]:
+                raise ValueError(f"{a.config} has bulges; the GPU search is mismatch-only")
+            if a.threads < 1 or a.hit_capacity < 1:
+                raise ValueError("threads and hit capacity must be positive")
+            genome = read_genome(a.genome, a.parser)
+            guides = read_guides_any(a.guides, a.parser) if a.guides else make_guides(
+                genome, a.n_guides, a.seed
+            )
+            from day13_dask import compare_two_gpus
+            report = compare_two_gpus(
+                genome, guides, cfg,
+                devices=tuple(device.strip() for device in a.devices.split(",") if device.strip()),
+                chunk_size=a.chunk_size, scheme=a.scheme, threads=a.threads,
+                hit_capacity=a.hit_capacity, out_path=a.out,
+            )
+            print(f"single-GPU hits : {report['single_gpu_hit_count']}")
+            print(f"two-GPU hits    : {report['multi_gpu_hit_count']}")
+            print(f"single SHA-256  : {report['single_gpu_sha256']}")
+            print(f"combined SHA-256: {report['multi_gpu_sha256']}")
+            print(f"tiles/workers   : {report['schedule']['tile_count']} / "
+                  f"{len(report['schedule']['workers'])}")
+            print(f"worker loads    : {report['schedule']['loads']}")
+            print(f"exact match     : {'yes' if report['identical'] else 'NO'}")
+            print(f"report          : {a.out}")
+            return 0 if report["identical"] else 1
+        except (ValueError, RuntimeError, OSError) as exc:
+            print("ERROR:", exc)
+            return 2
     if a.command in ("gpu", "multi"):
         debug_log(f"GPU config={a.config} backend={a.backend} runs={a.runs} warmup={a.warmup}")
         return cmd_gpu(a)
