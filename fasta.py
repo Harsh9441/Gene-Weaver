@@ -13,6 +13,7 @@
   python fasta.py benchmark --sizes 20000,100000 --guide-counts 1,10                     # Day 11: scaling and target verdict
   python fasta.py tui [--backend auto|gpu|emulated] [--config C2] [--scheme matrix]         # Day 9/10: Textual search pipeline
   python fasta.py dask-compare --genome genome.fa --devices 0,1                            # Day 13: compare one vs two GPUs
+  python fasta.py rank --hits hits.tsv --guides guides.tsv --pam NRG                      # Day 14: score and rank off-targets
   python fasta.py --debug baseline [--runs 5]                                                # verbose diagnostics
   python fasta.py baseline --debug [--runs 5]                                                # same, flag after command
   GENEWEAVER_DEBUG=1 python fasta.py selftest                                                # enable diagnostics via environment
@@ -323,6 +324,119 @@ def read_hits(path: str) -> list[Hit]:
                 g, c, s, st, mm, db, rb, t = line.rstrip("\n").split("\t")
                 out.append(Hit(g, c, int(s), st, int(mm), int(db), int(rb), t))
     return normalize(out)
+
+
+def score_off_target(guide_sequence: str, hit: Hit, pam: str = "NGG") -> dict:
+    """Return a transparent MIT-like mismatch score (higher means greater off-target risk).
+
+    This heuristic supports mismatch-only hits and NGG/NRG PAMs; it is not a
+    calibrated MIT or CFD implementation.
+    """
+    guide = guide_sequence.upper()
+    target = hit.target.upper()
+    if pam not in ("NGG", "NRG"):
+        raise ValueError("off-target scoring supports NGG and NRG PAMs")
+    if hit.db or hit.rb:
+        raise ValueError("off-target scoring does not support bulge hits")
+    if not guide or len(target) != len(guide) + len(pam):
+        raise ValueError("hit target length must equal guide length plus PAM length")
+    if any(base not in IUPAC for base in guide):
+        raise ValueError("guide contains an unsupported IUPAC base")
+    target_spacer, target_pam = target[:-len(pam)], target[-len(pam):]
+    if not pam_matches(target_pam, pam):
+        raise ValueError(f"hit PAM {target_pam!r} does not match {pam}")
+
+    positions = [
+        index + 1
+        for index, (guide_base, target_base) in enumerate(zip(guide, target_spacer))
+        if target_base not in IUPAC[guide_base]
+    ]
+    if len(positions) != hit.mm:
+        raise ValueError(f"hit mismatch count ({hit.mm}) does not match target sequence ({len(positions)})")
+
+    # Position 1 is the guide's 5' end; guide length is adjacent to the PAM.
+    distances_from_pam = [len(guide) - position + 1 for position in positions]
+    position_factor = 1.0
+    for distance in distances_from_pam:
+        position_factor *= 1.0 - 0.8 / distance
+    close_pairs = sum(
+        abs(left - right) <= 4
+        for index, left in enumerate(positions)
+        for right in positions[index + 1:]
+    )
+    distance_factor = 1.0 / (1 + close_pairs)
+    mismatch_count_factor = (
+        1.0 / (1.0 + (len(positions) - 1) / 4.0) ** 2 if positions else 1.0
+    )
+    pam_type = "NGG" if target_pam.endswith("GG") else "NAG"
+    pam_factor = 1.0 if pam_type == "NGG" else 0.2
+    score = 100.0 * position_factor * distance_factor * mismatch_count_factor * pam_factor
+    return {
+        "score": score,
+        "mismatch_positions": positions,
+        "pam_type": pam_type,
+        "position_factor": position_factor,
+        "distance_factor": distance_factor,
+        "mismatch_count_factor": mismatch_count_factor,
+        "pam_factor": pam_factor,
+    }
+
+
+def rank_off_targets(hits: list[Hit], guides: dict[str, str], pam: str = "NGG") -> list[dict]:
+    """Rank each guide's off-target hits from highest to lowest predicted risk."""
+    scored = []
+    for hit in hits:
+        if hit.guide_id not in guides:
+            raise ValueError(f"no guide sequence found for {hit.guide_id!r}")
+        details = score_off_target(guides[hit.guide_id], hit, pam)
+        scored.append({
+            "guide": hit.guide_id,
+            "chrom": hit.chrom,
+            "start": hit.start,
+            "strand": hit.strand,
+            "target": hit.target,
+            "mismatches": hit.mm,
+            **details,
+        })
+    scored.sort(key=lambda row: (
+        row["guide"], -row["score"], row["chrom"], row["start"], row["strand"], row["target"]
+    ))
+    ranks = {}
+    for row in scored:
+        guide_id = row["guide"]
+        ranks[guide_id] = ranks.get(guide_id, 0) + 1
+        row["rank"] = ranks[guide_id]
+        row["score"] = round(row["score"], 6)
+        for factor in ("position_factor", "distance_factor", "mismatch_count_factor", "pam_factor"):
+            row[factor] = round(row[factor], 6)
+    return scored
+
+
+def cmd_rank(a):
+    try:
+        guide_rows = read_guides(a.guides)
+        guides = {}
+        for guide_id, sequence in guide_rows:
+            if guide_id in guides:
+                raise ValueError(f"duplicate guide id {guide_id!r} in {a.guides}")
+            guides[guide_id] = sequence
+        rows = rank_off_targets(read_hits(a.hits), guides, a.pam)
+        report = {
+            "model": "MIT-like heuristic",
+            "pam_pattern": a.pam,
+            "higher_score": "greater predicted off-target risk",
+            "hits": rows,
+        }
+        parent = os.path.dirname(os.path.abspath(a.out))
+        os.makedirs(parent, exist_ok=True)
+        with open(a.out, "w") as fh:
+            json.dump(report, fh, indent=2)
+        print(f"ranked      : {len(rows)} off-target sites")
+        print(f"report      : {a.out}")
+        return 0
+    except (ValueError, RuntimeError, OSError) as exc:
+        print("ERROR:", exc)
+        return 2
 
 
 def write_guides(guides, path: str) -> None:
@@ -3219,6 +3333,43 @@ def selftest():
     calls = []
     ts, _ = time_runs(lambda: calls.append(1), runs=5, warmup=1)
     check("1 warm-up + 5 timed runs", len(calls) == 6 and len(ts) == 5)
+    print("Day 14 - off-target scoring and ranking")
+    score_guide = "A" * 20
+
+    def scoring_hit(positions=(), pam_sequence="AGG", mm=None):
+        target_spacer = list(score_guide)
+        for position in positions:
+            target_spacer[position - 1] = "C"
+        mismatch_count = len(positions) if mm is None else mm
+        return Hit("g", "chr1", 10, "+", mismatch_count, 0, 0,
+                   "".join(target_spacer) + pam_sequence)
+
+    exact_score = score_off_target(score_guide, scoring_hit(), "NRG")
+    weak_pam_score = score_off_target(score_guide, scoring_hit(pam_sequence="AAG"), "NRG")
+    proximal_score = score_off_target(score_guide, scoring_hit([20]), "NRG")
+    distal_score = score_off_target(score_guide, scoring_hit([1]), "NRG")
+    clustered_score = score_off_target(score_guide, scoring_hit([1, 3]), "NRG")
+    spaced_score = score_off_target(score_guide, scoring_hit([1, 10]), "NRG")
+    check("PAM type lowers NAG score relative to canonical NGG",
+          exact_score["pam_type"] == "NGG" and weak_pam_score["pam_type"] == "NAG"
+          and weak_pam_score["score"] < exact_score["score"])
+    check("distal mismatches score as riskier than PAM-proximal mismatches",
+          distal_score["score"] > proximal_score["score"]
+          and distal_score["mismatch_positions"] == [1])
+    check("close mismatch pairs are penalized relative to spaced pairs",
+          spaced_score["distance_factor"] > clustered_score["distance_factor"]
+          and spaced_score["score"] > clustered_score["score"])
+    check("more mismatches reduce the score",
+          distal_score["score"] > spaced_score["score"]
+          and spaced_score["mismatch_count_factor"] < 1.0)
+    ranked_scores = rank_off_targets(
+        [scoring_hit([20]), scoring_hit([1]), scoring_hit()], {"g": score_guide}, "NRG"
+    )
+    check("ranking is per-guide, descending by score, and rejects bulges",
+          [row["rank"] for row in ranked_scores] == [1, 2, 3]
+          and ranked_scores[0]["target"] == scoring_hit().target
+          and _raises(ValueError, score_off_target, score_guide,
+                      Hit("g", "chr1", 0, "+", 1, 1, 0, "A" * 20 + "AGG"), "NRG"))
     print("SELFTEST", "PASSED" if ok else "FAILED")
     return 0 if ok else 1
 
@@ -3709,6 +3860,11 @@ def main(argv=None):
     d13.add_argument("--seed", type=int, default=SEED)
     d13.add_argument("--parser", default="auto", choices=["auto", "bio", "builtin"])
     d13.add_argument("--out", default="results/day13_dask_comparison.json")
+    rank = sub.add_parser("rank", help="Day 14: score and rank mismatch-only off-target hits")
+    rank.add_argument("--hits", required=True, help="tab-separated hit file from the search")
+    rank.add_argument("--guides", required=True, help="tab-separated guide id and sequence file")
+    rank.add_argument("--pam", default="NGG", choices=["NGG", "NRG"])
+    rank.add_argument("--out", default="results/day14_ranked_off_targets.json")
     tr = sub.add_parser("transfers", help="Day 7/8: compare matrix, compact and multi transfer schemes")
     tr.add_argument("--config", default="C2", choices=sorted(CONFIGS))
     tr.add_argument("--backend", default="auto", choices=["auto", "gpu", "emulated"])
@@ -3988,6 +4144,8 @@ def main(argv=None):
         except (ValueError, RuntimeError, OSError) as exc:
             print("ERROR:", exc)
             return 2
+    if a.command == "rank":
+        return cmd_rank(a)
     if a.command in ("gpu", "multi"):
         debug_log(f"GPU config={a.config} backend={a.backend} runs={a.runs} warmup={a.warmup}")
         return cmd_gpu(a)

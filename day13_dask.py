@@ -26,6 +26,14 @@ def plan_balanced_chunks(genome, chunk_size, overlap, workers, guide_count):
     workers = tuple(workers)
     if not workers:
         raise ValueError("at least one Dask worker is required")
+    if chunk_size is None or chunk_size < 1:
+        raise ValueError("chunk size must be positive")
+    if overlap is None or overlap < 0:
+        raise ValueError("overlap must be non-negative")
+    if guide_count is None or guide_count < 0:
+        raise ValueError("guide count must be non-negative")
+    if not isinstance(genome, dict):
+        raise ValueError("genome must be a chromosome mapping")
     total_bp = sum(map(len, genome.values()))
     if total_bp > 1:
         chunk_size = min(chunk_size, max(1, math.ceil(total_bp / len(workers))))
@@ -78,10 +86,14 @@ def distributed_gpu_search(genome, guides, cfg, client, workers=None, chunk_size
     """Search tiles on pinned Dask workers and merge their canonical hit records."""
     if not genome or not guides:
         return [], {"workers": [], "tile_count": 0, "loads": {}}
+    if client is None:
+        raise ValueError("a Dask client is required")
     if backend not in ("gpu", "emulated"):
         raise ValueError("backend must be gpu or emulated")
     if isinstance(cfg, str):
         cfg = fasta.CONFIGS[cfg]
+    if cfg.get("db", 0) or cfg.get("rb", 0):
+        raise ValueError("Day 13 supports mismatch-only configurations only")
     if backend == "gpu" and fasta.gpu_backend("gpu") != "gpu":
         raise RuntimeError("a working CUDA GPU is required for Day 13 GPU searches")
     if scheme not in fasta.SCHEMES:
@@ -145,11 +157,14 @@ def _validate_gpu_workers(client, workers):
     infos = client.run(_worker_gpu_info, workers=list(workers))
     if len(infos) < 2:
         raise RuntimeError("could not inspect two GPU workers")
-    visible_devices = [info["visible_device"] for info in infos.values()]
-    if all(visible_devices) and len(set(visible_devices)) != len(visible_devices):
-        raise RuntimeError("Dask workers are not isolated to distinct CUDA devices")
     if not all(info["device_id"] >= 0 for info in infos.values()):
         raise RuntimeError("one or more Dask workers could not initialize CUDA")
+    visible_devices = [info["visible_device"] for info in infos.values()]
+    physical_devices = [int(info["device_id"]) for info in infos.values()]
+    if len(set(physical_devices)) != len(physical_devices):
+        raise RuntimeError("Dask workers are not isolated to distinct CUDA devices")
+    if all(visible_devices) and len(set(visible_devices)) != len(visible_devices):
+        raise RuntimeError("Dask workers are not isolated to distinct CUDA devices")
     return infos
 
 
@@ -157,8 +172,15 @@ def compare_two_gpus(genome, guides, cfg, devices=("0", "1"), chunk_size=None,
                      scheme="multi", threads=128, hit_capacity=64, out_path=None,
                      cluster_factory=None, client_factory=None):
     """Compare one-GPU and two-GPU output. Creates and closes a local Dask-CUDA cluster."""
-    if len(devices) != 2 or len(set(devices)) != 2:
+    devices = tuple(str(device).strip() for device in devices)
+    if len(devices) != 2 or len(set(devices)) != 2 or not all(devices):
         raise ValueError("exactly two distinct GPU device ids are required")
+    if isinstance(cfg, str):
+        cfg = fasta.CONFIGS[cfg]
+    if chunk_size is not None and chunk_size < 1:
+        raise ValueError("chunk size must be positive")
+    if cfg.get("db", 0) or cfg.get("rb", 0):
+        raise ValueError("Day 13 supports mismatch-only configurations only")
     if fasta.gpu_backend("gpu") != "gpu":
         raise RuntimeError("Day 13 requires two working CUDA GPUs")
 
@@ -183,10 +205,10 @@ def compare_two_gpus(genome, guides, cfg, devices=("0", "1"), chunk_size=None,
     effective_chunk_size = chunk_size or _default_chunk_size(
         sum(map(len, genome.values()))
     )
-    single_hits = fasta.gpu_search(
+    single_hits = fasta.normalize(fasta.gpu_search(
         genome, guides, cfg, chunk_size=effective_chunk_size, backend="gpu",
         scheme=scheme, threads=threads, hit_capacity=hit_capacity,
-    )
+    ))
     cluster = cluster_factory(
         CUDA_VISIBLE_DEVICES=",".join(devices),
         n_workers=2,
