@@ -1,0 +1,63 @@
+{
+  "tool": "geneweaver-cuda",
+  "implementation": "cuda-emulated-multi",
+  "backend": "emulated",
+  "rules_version": "1.0",
+  "created": "2026-11-29T19:51:35",
+  "genome": "test",
+  "genome_sha256": "33ad9a57103ed7ea0ba3fa41f71c3a2290b265ef26ab60e07900ce87902ffc5a",
+  "genome_bp": 222,
+  "guide_set": "test",
+  "n_guides": 1,
+  "config": "C2",
+  "config_detail": {
+    "pam": "NGG",
+    "mm": 4,
+    "db": 0,
+    "rb": 0
+  },
+  "runs_s": [
+    0.001065
+  ],
+  "median_search_s": 0.001065300006303005,
+  "iqr_s": [
+    0.001065300006303005,
+    0.001065300006303005
+  ],
+  "unstable": false,
+  "gps": 416784.00203980884,
+  "total_hits": 0,
+  "gpu": {
+    "backend": "emulated",
+    "device": null,
+    "compute_capability": null,
+    "simulator": false
+  },
+  "threads_per_block": 32,
+  "chunk_size": 450450,
+  "scheme": "multi",
+  "transfers": {
+    "h2d_bytes": 23,
+    "h2d_calls": 2,
+    "h2d_s": 0.0,
+    "d2h_bytes": 8,
+    "d2h_calls": 2,
+    "d2h_s": 0.0,
+    "allocs": 6,
+    "alloc_bytes": 797,
+    "launches": 1,
+    "kernel_s": 0.0
+  },
+  "hardware": {
+    "os": "Windows-11-10.0.26300-SP0",
+    "cpu": "AMD64 Family 25 Model 124 Stepping 0, AuthenticAMD",
+    "cores": 12,
+    "python": "CPython 3.14.3"
+  },
+  "correctness": {
+    "matches_baseline": true,
+    "note": "identical to the Day 5 pure-Python baseline",
+    "planted_total": null,
+    "planted_found": null
+  }
+}
