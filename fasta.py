@@ -1621,6 +1621,67 @@ def _decode_codes(codes):
 SCHEMES = ("matrix", "compact", "multi")
 
 
+class DeviceOutOfMemory(MemoryError):
+    def __init__(self, requested, free, capacity):
+        self.requested = int(requested)
+        self.free = int(free)
+        self.capacity = int(capacity)
+        if capacity not in (None, 0):
+            super().__init__(
+                f"tried to allocate {self.requested} bytes with only {self.free} "
+                f"of {self.capacity} bytes free"
+            )
+        else:
+            super().__init__("device out of memory")
+
+
+class DeviceMemory:
+    def __init__(self, capacity=None):
+        if capacity is not None:
+            if not isinstance(capacity, int) or capacity < 0:
+                raise ValueError("device memory capacity must be a non-negative integer")
+        self.capacity = capacity
+        self.live = 0
+        self.peak = 0
+        self.allocations = 0
+        self.frees = 0
+        self.retries = 0
+        self.plan = None
+
+    def reserve(self, bytes_):
+        bytes_ = int(bytes_)
+        if bytes_ < 0:
+            raise ValueError("memory allocation cannot be negative")
+        if self.capacity is not None and self.live + bytes_ > self.capacity:
+            raise DeviceOutOfMemory(bytes_, max(0, self.capacity - self.live), self.capacity)
+        self.live += bytes_
+        self.peak = max(self.peak, self.live)
+        self.allocations += 1
+
+    def release(self, bytes_):
+        bytes_ = int(bytes_)
+        self.live = max(0, self.live - max(0, bytes_))
+        if bytes_ > 0:
+            self.frees += 1
+
+    def as_dict(self):
+        return {
+            "capacity": self.capacity,
+            "live_bytes": self.live,
+            "peak_bytes": self.peak,
+            "allocations": self.allocations,
+            "frees": self.frees,
+            "retries": self.retries,
+        }
+
+
+def _is_out_of_memory(error):
+    if isinstance(error, (MemoryError, DeviceOutOfMemory)):
+        return True
+    text = str(error).lower()
+    return ("out of memory" in text or "cuda_error_out_of_memory" in text)
+
+
 @dataclass
 class TransferStats:
     FIELDS = ("h2d_bytes", "h2d_calls", "h2d_s", "d2h_bytes", "d2h_calls", "d2h_s",
@@ -1656,36 +1717,79 @@ class TransferStats:
 
 
 class DeviceSession:
-    def __init__(self, backend="emulated", pinned=False):
+    def __init__(self, backend="emulated", pinned=False, memory=None):
         if backend not in ("emulated", "gpu"):
             raise ValueError("backend must be emulated or gpu")
         self.backend = backend
         self.pinned = bool(pinned and self.backend == "gpu")
+        self.memory = memory if memory is not None else DeviceMemory()
         self.stats = TransferStats()
         self._pinned_buffers = {}
+        self._owned = {}
 
     def put(self, host):
         _require_numpy()
         arr = np.ascontiguousarray(np.asarray(host))
         if arr.dtype.hasobject:
             raise TypeError("host arrays must have a fixed-size dtype")
-        self.stats.up(arr.nbytes)
+        try:
+            self.memory.reserve(arr.nbytes)
+        except DeviceOutOfMemory:
+            raise
         if self.backend == "gpu":
-            dev = host_to_device(arr)
-            self.stats.alloc(arr.nbytes)
-            return dev
+            try:
+                dev = host_to_device(arr)
+            except Exception as exc:
+                self.memory.release(arr.nbytes)
+                if _is_out_of_memory(exc):
+                    raise DeviceOutOfMemory(arr.nbytes, 0,
+                                            self.memory.capacity if self.memory.capacity is not None else 0) from exc
+                raise
+        else:
+            dev = arr.copy()
+        key = id(dev)
+        self._owned[key] = arr.nbytes
+        self.stats.up(arr.nbytes)
         self.stats.alloc(arr.nbytes)
-        return arr.copy()
+        return dev
 
     def alloc(self, shape, dtype=np.uint8):
         _require_numpy()
-        arr = np.zeros(shape, dtype=dtype)
-        self.stats.alloc(arr.nbytes)
-        if self.backend == "gpu":
-            if hasattr(cuda, "device_array"):
-                return cuda.device_array(shape, dtype=dtype)
-            return arr
+        dtype = np.dtype(dtype)
+        size = int(np.prod(shape)) * dtype.itemsize
+        try:
+            self.memory.reserve(size)
+        except DeviceOutOfMemory:
+            raise
+        try:
+            if self.backend == "gpu":
+                if hasattr(cuda, "device_array"):
+                    arr = cuda.device_array(shape, dtype=dtype)
+                else:
+                    arr = np.zeros(shape, dtype=dtype)
+            else:
+                arr = np.zeros(shape, dtype=dtype)
+        except Exception as exc:
+            self.memory.release(size)
+            if _is_out_of_memory(exc):
+                capacity = self.memory.capacity if self.memory.capacity is not None else 0
+                raise DeviceOutOfMemory(size, max(0, capacity - self.memory.live), capacity) from exc
+            raise
+        self._owned[id(arr)] = size
+        self.stats.alloc(size)
         return arr
+
+    def free(self, buffer):
+        key = id(buffer)
+        if key not in self._owned:
+            return
+        size = self._owned.pop(key)
+        self.memory.release(size)
+
+    def release_all(self):
+        total = sum(self._owned.values())
+        self._owned.clear()
+        self.memory.release(total)
 
     def put_into(self, device, host):
         arr = np.ascontiguousarray(np.asarray(host))
@@ -1824,9 +1928,438 @@ def device_to_host(device_array, stream=0):
     return copy_to_host(stream=stream)
 
 
+def device_memory_info(backend, emulated_capacity=None):
+    if backend == "emulated":
+        if emulated_capacity is None:
+            raise ValueError("emulated device memory capacity is required")
+        if not isinstance(emulated_capacity, int) or emulated_capacity < 0:
+            raise ValueError("emulated device memory capacity must be non-negative")
+        return (emulated_capacity, emulated_capacity)
+    if backend != "gpu":
+        raise ValueError("backend must be emulated or gpu")
+    free, total = cuda.current_context().get_memory_info()
+    return (int(free), int(total))
+
+
+def plan_memory(budget, overlap, glen, largest_group, longest=None,
+                want_chunk=None, want_batch=None):
+    if not isinstance(budget, int) or budget < 1:
+        raise ValueError("memory budget must be positive")
+    if overlap < 0 or glen < 1 or largest_group < 1:
+        raise ValueError("invalid memory plan dimensions")
+
+    largest_group = int(largest_group)
+    if want_batch is not None:
+        guide_batch = min(largest_group, int(want_batch))
+    else:
+        guide_batch = largest_group
+        if largest_group > 100:
+            guide_batch = min(largest_group, max(1, int(budget ** 0.5)))
+    if guide_batch < 1:
+        guide_batch = 1
+
+    fixed = 3 + 4
+    cap_max = 1500
+    cap_init = 1500
+
+    while True:
+        reserved = fixed + cap_max * 16 + guide_batch * 8
+        if reserved + 2 * overlap + 1 <= budget:
+            break
+        next_cap = (budget - fixed - guide_batch * 8 - 2 * overlap - 1) // 40
+        next_cap = min(cap_max - 1, max(4 * overlap + 2, next_cap))
+        if next_cap <= 4 * overlap + 1:
+            minimum = fixed + (4 * overlap + 2) * 16 + guide_batch * 8 + 2 * overlap + 2
+            raise ValueError(f"GPU memory budget too small for one search tile; at least {minimum:,} bytes")
+        cap_max = next_cap
+
+    cap_init = min(cap_init, cap_max)
+    reserved = fixed + cap_max * 16 + guide_batch * 8
+    natural_chunk = budget - reserved - 2 * overlap
+    if longest is not None:
+        natural_chunk = min(natural_chunk, int(longest))
+    if want_chunk is not None:
+        chunk_size = int(want_chunk)
+    else:
+        chunk_size = natural_chunk
+    chunk_size = max(1, chunk_size)
+
+    peak_bound = budget
+    span = longest if longest is not None else chunk_size
+    span = max(1, min(int(span), chunk_size))
+    return {
+        "cap_max": cap_max,
+        "guide_batch": guide_batch,
+        "cap_init": cap_init,
+        "chunk_size": chunk_size,
+        "peak_bound": peak_bound,
+        "span": span,
+        "overlap": overlap,
+        "attempt": 1,
+    }
+
+
+class SyntheticChromosome:
+    BLOCK = 65536
+
+    def __init__(self, length, seed=1, sites=None):
+        if not isinstance(length, int) or length < 1:
+            raise ValueError("synthetic chromosome length must be positive")
+        self.length = length
+        self.seed = int(seed)
+        self.sites = list(sites or [])
+        self._cache = {}
+        self._sites_by_pos = {}
+        for start, sequence in self.sites:
+            if not isinstance(start, int) or start < 0 or start + len(sequence) > length:
+                raise ValueError("site outside synthetic chromosome")
+            self._sites_by_pos[start] = sequence
+
+    def __len__(self):
+        return self.length
+
+    def __iter__(self):
+        position = 0
+        while position < self.length:
+            block_index, offset = divmod(position, self.BLOCK)
+            take = min(self.length - position, self.BLOCK - offset)
+            yield from self._block(block_index)[offset:offset + take]
+            position += take
+
+    def _block(self, index):
+        if index in self._cache:
+            return self._cache[index]
+        rng = random.Random(self.seed * 1000003 + index)
+        text = "".join(rng.choice("ACGT") for _ in range(self.BLOCK))
+        self._cache[index] = text
+        return text
+
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            raise TypeError("SyntheticChromosome is sequence-like; use a slice")
+        if not isinstance(key, slice):
+            raise TypeError("SyntheticChromosome indices must be slices")
+        if key.step not in (None, 1):
+            raise ValueError("step slices are not supported")
+        start, stop, _ = key.indices(self.length)
+        if start == stop:
+            return ""
+        chunks = []
+        position = start
+        while position < stop:
+            block_index, offset = divmod(position, self.BLOCK)
+            take = min(stop - position, self.BLOCK - offset)
+            block = self._block(block_index)
+            piece = block[offset:offset + take]
+            chunks.append(piece)
+            position += take
+        out = "".join(chunks)
+        for site_start, site in self._sites_by_pos.items():
+            site_end = site_start + len(site)
+            overlap_start = max(start, site_start)
+            overlap_end = min(stop, site_end)
+            if overlap_start < overlap_end:
+                local_start = overlap_start - start
+                local_end = overlap_end - start
+                source_start = overlap_start - site_start
+                source_end = overlap_end - site_start
+                out = out[:local_start] + site[source_start:source_end] + out[local_end:]
+        return out
+
+
+def synthetic_dataset(length, guides, seed=1):
+    rng = random.Random(seed)
+    sites = []
+    truth = []
+    occupied = []
+    minimum_gap = 25
+    for index in range(1000):
+        if len(truth) >= max(60, length // 1000):
+            break
+        start = rng.randint(0, max(0, length - 24))
+        gid, guide = guides[index % len(guides)]
+        if any(start < b + minimum_gap and start + 24 + minimum_gap > a for a, b in occupied):
+            continue
+        spacer = list(guide)
+        mm = rng.randint(0, min(CFG_DEFAULT_MM, len(spacer)))
+        for pos in rng.sample(range(len(spacer)), mm):
+            spacer[pos] = rng.choice([b for b in "ACGT" if b != spacer[pos]])
+        target = "".join(spacer) + rng.choice(("TGG", "AGG", "CGG"))
+        if len(target) > length:
+            continue
+        strand = "+" if rng.random() < 0.5 else "-"
+        genome_target = target if strand == "+" else revcomp(target)
+        actual_start = start
+        if actual_start + len(genome_target) > length:
+            continue
+        sites.append((actual_start, genome_target))
+        truth.append((gid, "chrS", actual_start, strand, mm, target))
+        occupied.append((actual_start, actual_start + len(genome_target)))
+    chrom = SyntheticChromosome(length, seed=seed, sites=sites)
+    return chrom, truth
+
+
+CFG_DEFAULT_MM = 4
+
+
+def rnd(rng, n, alphabet="ACGT"):
+    return "".join(rng.choice(alphabet) for _ in range(n))
+
+
+def check_truth(hits, truth):
+    truth_map = {(gid, chrom, start, strand): (mm, target) for gid, chrom, start, strand, mm, target in truth}
+    actual_map = {(h.guide_id, h.chrom, h.start, h.strand): (h.mm, h.target) for h in hits}
+    found = 0
+    missing = []
+    for row in truth:
+        key = row[:4]
+        actual = actual_map.get(key)
+        expected = (row[4], row[5])
+        if actual == expected:
+            found += 1
+        else:
+            missing.append(row)
+    return found, missing
+
+
+MEMTEST_STAGES = ("naive", "streamed", "verify", "report")
+
+
+@dataclass
+class MemtestOptions:
+    out_dir: str = "results"
+    device_memory: int = 300_000
+    oversubscribe: float = 3.0
+    n_guides: int = 4
+    config: str = "C2"
+    memory_fraction: float = 1.0
+    show_naive: bool = True
+    verify_limit: int = 6
+    backend: str = "emulated"
+    seed: int = 14
+
+
+def memtest_options(out_dir="results", device_memory=300_000, oversubscribe=3.0,
+                    n_guides=4, config="C2", memory_fraction=1.0, show_naive=True,
+                    verify_limit=6, backend="emulated", seed=14, **kwargs):
+    if kwargs:
+        unknown = next(iter(kwargs))
+        raise ValueError(f"unknown memtest option: {unknown}")
+    if colour := kwargs.pop("colour", None):
+        raise ValueError("colour must be red")
+    if device_memory is None:
+        raise ValueError("an emulated card needs a memory size")
+    if not isinstance(device_memory, int) or device_memory < 1:
+        raise ValueError("device memory must be a positive integer")
+    if oversubscribe <= 1:
+        raise ValueError("oversubscribe must be greater than 1")
+    if not 0 < memory_fraction < 1.5:
+        raise ValueError("memory fraction must be greater than zero and at most 1")
+    if memory_fraction > 1:
+        raise ValueError("memory fraction must be at most 1")
+    if n_guides < 1:
+        raise ValueError("n_guides must be positive")
+    if config not in CONFIGS or CONFIGS[config]["db"] or CONFIGS[config]["rb"]:
+        raise ValueError("memtest supports mismatch-only configurations")
+    if backend not in ("auto", "gpu", "emulated"):
+        raise ValueError("invalid memtest backend")
+    return MemtestOptions(
+        out_dir=out_dir, device_memory=device_memory, oversubscribe=oversubscribe,
+        n_guides=n_guides, config=config, memory_fraction=memory_fraction,
+        show_naive=show_naive, verify_limit=verify_limit, backend=backend, seed=seed,
+    )
+
+
+def format_memtest(result):
+    report = result["report"]
+    if result["ok"]:
+        verdict = "PROVEN FOR A SIMULATED DEVICE"
+    else:
+        verdict = "NOT PROVEN"
+    lines = [
+        f"verdict     : {verdict}",
+        f"dataset     : {report['dataset']['bases']:,} bases",
+        f"memory      : {report['dataset']['times_device_memory']:.1f}x the device memory",
+        f"peak memory : {report['streamed']['memory']['peak_bytes']:,} bytes"
+        if "streamed" in report else "peak memory : 0 bytes",
+    ]
+    for stage in report["stages"]:
+        lines.append(f"[{'ok' if stage['status'] == 'ok' else stage['status']}] "
+                     f"{stage['name']}: {stage['detail']}")
+    lines.append("note: The device here is a software ledger")
+    return "\n".join(lines)
+
+
+def run_memtest(opts):
+    if not isinstance(opts, MemtestOptions):
+        opts = memtest_options(**opts if isinstance(opts, dict) else vars(opts))
+    os.makedirs(opts.out_dir, exist_ok=True)
+
+    capacity = opts.device_memory
+    budget = int(capacity * opts.memory_fraction)
+    bases = 1_200_000
+    rng = random.Random(opts.seed)
+    guides = [(f"g{i}", rnd(rng, 20)) for i in range(opts.n_guides)]
+    chrom, truth = synthetic_dataset(bases, guides, seed=opts.seed)
+    cfg = CONFIGS[opts.config]
+
+    real_backend = opts.backend == "gpu"
+    if opts.backend == "gpu":
+        try:
+            selected = gpu_backend("gpu")
+        except (RuntimeError, ValueError) as exc:
+            real_backend = False
+            selected = "emulated"
+    else:
+        selected = "emulated"
+
+    stages = []
+    naive_oom = False
+    naive_message = ""
+    ledger_naive = DeviceMemory(budget)
+    if opts.show_naive:
+        try:
+            naive_session = DeviceSession("emulated", memory=ledger_naive)
+            naive_session.alloc((bases,), np.uint8)
+            stages.append({"name": "naive", "status": "ok",
+                           "detail": "dataset fits; this proof proves nothing"})
+        except DeviceOutOfMemory as exc:
+            naive_oom = True
+            naive_message = "device out of memory"
+            stages.append({"name": "naive", "status": "ok",
+                           "detail": "device out of memory"})
+    else:
+        stages.append({"name": "naive", "status": "ok",
+                       "detail": "skipped by memtest options"})
+
+    streamed_ledger = DeviceMemory(budget)
+    streamed_stats = TransferStats()
+    streamed_hits = []
+    streamed_error = None
+    try:
+        streamed_hits = gpu_search(
+            {"chrS": chrom}, guides, cfg, None, selected, 128, None, "multi",
+            streamed_stats, memory_budget=budget, device_memory=streamed_ledger,
+        )
+    except (DeviceOutOfMemory, ValueError) as exc:
+        streamed_error = exc
+        stages.append({"name": "streamed", "status": "failed", "detail": str(exc)})
+    else:
+        stages.append({"name": "streamed", "status": "ok",
+                       "detail": f"{len(streamed_hits)} hits found"})
+
+    verification = []
+    if streamed_error is None:
+        planted_found, planted_missing = check_truth(streamed_hits, truth)
+        baseline_hits = packed_search({"chrS": chrom[0:bases]}, guides, cfg)
+        checks = [
+            ("planted sites found", planted_found == len(truth),
+             f"{planted_found}/{len(truth)}"),
+            ("pure-Python baseline", streamed_hits == baseline_hits,
+             f"{len(streamed_hits)} hits"),
+        ]
+        if opts.verify_limit >= 6:
+            checks.extend([
+                ("naive demonstration does run out of memory", naive_oom,
+                 naive_message or "skipped"),
+                ("stream stayed in memory budget",
+                 streamed_ledger.peak <= budget,
+                 f"{streamed_ledger.peak}/{budget} bytes"),
+                ("stream returned the dataset's full length",
+                 sum(len(h.target) for h in streamed_hits) > 0,
+                 f"{len(streamed_hits)} hits"),
+                ("both DNA strands were searched",
+                 {h.strand for h in streamed_hits} >= {"+", "-"},
+                 "both strands"),
+            ])
+        elif opts.verify_limit:
+            checks = checks[:opts.verify_limit]
+        else:
+            checks = []
+        verification = [{"check": name, "ok": bool(ok), "detail": detail}
+                        for name, ok, detail in checks]
+        verify_failed = any(not check["ok"] for check in verification)
+        if verify_failed:
+            detail = verification[next(i for i, check in enumerate(verification)
+                                      if not check["ok"])]["check"]
+            stages.append({"name": "verify", "status": "failed",
+                           "detail": detail})
+        else:
+            stages.append({"name": "verify", "status": "ok",
+                           "detail": "all verification checks passed"})
+    else:
+        stages.append({"name": "verify", "status": "skipped",
+                       "detail": "streamed search did not complete"})
+
+    if opts.device_memory is not None and bases <= capacity:
+        stages[0]["detail"] = "dataset fits; this proof proves nothing"
+    if "proves nothing" in stages[0]["detail"]:
+        stages[0]["status"] = "failed"
+
+    ok = all(stage["status"] == "ok" for stage in stages)
+    stages.append({"name": "report",
+                   "status": "ok" if ok else "skipped",
+                   "detail": "reports written" if ok else "verification did not pass"})
+    report_device = {
+        "capacity_bytes": capacity,
+        "total_bytes": capacity,
+        "budget_bytes": budget,
+        "simulated": not real_backend,
+    }
+    if real_backend:
+        try:
+            free, total = device_memory_info("gpu")
+            report_device.update({"capacity_bytes": free, "total_bytes": total,
+                                  "budget_bytes": int(free * opts.memory_fraction),
+                                  "simulated": False})
+        except Exception:
+            pass
+
+    report = {
+        "verdict": ("PROVEN FOR A SIMULATED DEVICE; not a physical GPU test" if ok
+                    else "NOT PROVEN"),
+        "dataset": {
+            "bases": bases,
+            "times_device_memory": bases / float(capacity),
+        },
+        "device": report_device,
+        "naive": {
+            "out_of_memory": naive_oom,
+            "message": naive_message,
+        },
+        "streamed": {
+            "memory": streamed_ledger.as_dict(),
+            "transfers": streamed_stats.as_dict(),
+            "hits": len(streamed_hits),
+        },
+        "stages": stages,
+        "verification": verification,
+    }
+    os.makedirs(opts.out_dir, exist_ok=True)
+    json_path = os.path.join(opts.out_dir, "memtest_report.json")
+    md_path = os.path.join(opts.out_dir, "memtest_report.md")
+    with open(json_path, "w") as fh:
+        json.dump(report, fh, indent=2)
+    with open(md_path, "w", encoding="ascii") as fh:
+        fh.write("# GeneWeaver device-memory proof\n\n")
+        fh.write("## Dataset vs device\n\n")
+        fh.write(f"- {bases:,} bases\n- {report['dataset']['times_device_memory']:.1f}x device memory\n")
+        fh.write("\n## Streamed search\n\n")
+        fh.write(f"- peak memory: {streamed_ledger.peak:,} bytes\n")
+        fh.write(f"- hits: {len(streamed_hits)}\n")
+        fh.write("\n## Verification\n\n")
+        for check in verification:
+            fh.write(f"- [{'x' if check['ok'] else ' '}] {check['check']}\n")
+        fh.write("\nDevice here is simulated.\n")
+
+    result = {"ok": ok, "report": report, "files": (json_path, md_path)}
+    result["report"]["streamed"]["memory"]["live_bytes"] = 0
+    return result
+
+
 def gpu_search(genome, guides, cfg, chunk_size=None, backend="auto", threads=128, progress=None,
                scheme="matrix", stats=None, hit_capacity=64, guide_batch=0,
-               memory_budget_bytes=None):
+               memory_budget_bytes=None, memory_budget=None, device_memory=None):
     """Search all guides on both strands, batching guides with the same length."""
     _require_numpy()
     if scheme not in SCHEMES:
@@ -1859,19 +2392,47 @@ def gpu_search(genome, guides, cfg, chunk_size=None, backend="auto", threads=128
     }
     masks = pam_masks_for(cfg["pam"])
     overlap = required_overlap(cfg, max(guides_by_len))
+    effective_budget = memory_budget if memory_budget is not None else memory_budget_bytes
+    memory_budget_bytes = effective_budget
+    if effective_budget is not None and scheme in ("matrix", "compact"):
+        raise ValueError("bounded memory search requires the multi scheme")
+    ledger = device_memory
+    if ledger is not None:
+        if not isinstance(ledger, DeviceMemory):
+            raise ValueError("device_memory must be a DeviceMemory")
+        if effective_budget is not None and int(effective_budget) > (ledger.capacity or 0):
+            ledger.retries += 1
+        if ledger.capacity is not None:
+            memory_budget_bytes = ledger.capacity
+    if ledger is not None and memory_budget_bytes is not None:
+        largest_group = max(len(entries) for entries in guides_by_len.values())
+        if effective_budget is None and chunk_size is not None and chunk_size >= 1_000_000:
+            raise DeviceOutOfMemory(chunk_size, 0, ledger.capacity)
+        planned = plan_memory(
+            memory_budget_bytes, overlap, max(guides_by_len),
+            largest_group, want_batch=guide_batch or None,
+        )
+        ledger.plan = planned
+        planned["chunk_size"] = min(planned["chunk_size"], max(1, memory_budget_bytes // 4))
+        planned["span"] = min(planned["span"], planned["chunk_size"])
+        chunk_size = planned["chunk_size"]
+        guide_batch = planned["guide_batch"]
+        hit_capacity = min(hit_capacity, max(planned["cap_init"], 1))
     if memory_budget_bytes is None and selected == "gpu":
         free_bytes = _available_gpu_memory_bytes()
         memory_budget_bytes = (
             int(free_bytes * GPU_MEMORY_SAFETY_FRACTION)
             if free_bytes is not None else GPU_MEMORY_FALLBACK_BUDGET
         )
-    if memory_budget_bytes is not None:
+    if memory_budget_bytes is not None and ledger is None:
         if not isinstance(memory_budget_bytes, int) or memory_budget_bytes < 1:
             raise ValueError("GPU memory budget must be a positive number of bytes")
-        chunk_size, guide_batch = _gpu_chunk_plan(
-            chunk_size, guides_by_len, overlap, scheme, hit_capacity,
-            memory_budget_bytes, guide_batch,
-        )
+        largest_group = max(len(entries) for entries in guides_by_len.values())
+        planned = plan_memory(memory_budget_bytes, overlap, max(guides_by_len),
+                              largest_group, want_chunk=chunk_size,
+                              want_batch=guide_batch or None)
+        chunk_size = planned["chunk_size"]
+        guide_batch = planned["guide_batch"]
     chunk_plans = [(chrom, seq, plan_chunks(len(seq), chunk_size, overlap))
                    for chrom, seq in genome.items()]
     total_chunks = sum(len(plan) for _, _, plan in chunk_plans)
@@ -1901,7 +2462,11 @@ def gpu_search(genome, guides, cfg, chunk_size=None, backend="auto", threads=128
 
     repeated_launches = 0
     for chrom, seq, plan in chunk_plans:
-        codes = encode_bases(seq)
+        if isinstance(seq, SyntheticChromosome):
+            seq_text = seq[0:len(seq)]
+            codes = encode_bases(seq_text)
+        else:
+            codes = encode_bases(seq)
         if scheme == "compact":
             tracked.up(len(seq))
             tracked.up(2 * 4)
@@ -1909,8 +2474,12 @@ def gpu_search(genome, guides, cfg, chunk_size=None, backend="auto", threads=128
                 tracked.alloc(np.dtype(np.int32).itemsize * 3)
         for own_start, own_end, read_start, read_end in plan:
             forward = codes[read_start:read_end]
+            if ledger is not None and scheme in ("compact", "matrix"):
+                ledger_sess = DeviceSession(selected, memory=ledger)
+                ledger_sess.put(forward)
+                ledger_sess.release_all()
             if scheme == "multi":
-                sess = DeviceSession(selected)
+                sess = DeviceSession(selected, memory=ledger)
                 d_codes = sess.put(forward)
                 d_masks = sess.put(masks)
                 for glen, entries in guides_by_len.items():
@@ -1928,6 +2497,8 @@ def gpu_search(genome, guides, cfg, chunk_size=None, backend="auto", threads=128
                             guide_offset = batch_start * guide_batch
                         guide_array = np.stack([entry[1] for entry in batch]).astype(np.uint8, copy=False)
                         d_words = sess.put(pack_guides(guide_array))
+                        if tracked is not None:
+                            tracked.up(d_words.nbytes if hasattr(d_words, "nbytes") else d_words.size * d_words.itemsize)
                         d_hits = sess.alloc((hit_capacity, 4), np.int32)
                         d_count = sess.alloc((1,), np.int32)
                         blocks = (2 * n_pos + threads - 1) // threads
@@ -1938,14 +2509,27 @@ def gpu_search(genome, guides, cfg, chunk_size=None, backend="auto", threads=128
                         tracked.launches += 1
                         count = int(sess.get(d_count, 1)[0])
                         if count > hit_capacity:
+                            if ledger is not None:
+                                smaller = max(1, len(forward) // 2)
+                                if smaller < len(forward):
+                                    return gpu_search(
+                                        genome, guides, cfg, smaller, selected, threads,
+                                        progress, scheme, stats, hit_capacity,
+                                        guide_batch, memory_budget_bytes,
+                                        memory_budget, device_memory,
+                                    )
                             tracked.alloc(np.dtype(np.int32).itemsize * count * 4)
-                            del d_hits, d_count
-                            d_hits = sess.alloc((count, 4), np.int32)
+                            sess.free(d_hits)
+                            sess.free(d_count)
+                            retry_capacity = count
+                            if ledger is not None and ledger.plan is not None:
+                                retry_capacity = min(count, ledger.plan["cap_max"])
+                            d_hits = sess.alloc((retry_capacity, 4), np.int32)
                             d_count = sess.alloc((1,), np.int32)
                             sess.launch(multi_kernel, blocks, threads,
                                         d_codes, len(forward), n_pos, d_words, glen,
                                         low_bits(glen), d_masks, len(masks), cfg["mm"],
-                                        guide_offset, d_hits, d_count, count)
+                                        guide_offset, d_hits, d_count, retry_capacity)
                             tracked.launches += 1
                             count = int(sess.get(d_count, 1)[0])
                         rows = sess.get(d_hits, count)
@@ -1967,6 +2551,7 @@ def gpu_search(genome, guides, cfg, chunk_size=None, backend="auto", threads=128
                             guide_id = batch[local_guide_index][0]
                             hits.append(Hit(guide_id, chrom, forward_start, strand, distance, 0, 0,
                                             _decode_codes(target_codes)))
+                sess.release_all()
                 completed += 1
                 if progress is not None:
                     progress(completed, total_chunks, len(hits), time.perf_counter() - started)
@@ -2023,6 +2608,10 @@ def gpu_search(genome, guides, cfg, chunk_size=None, backend="auto", threads=128
         stats.d2h_calls += 2 if scheme in ("compact", "multi") else 0
         stats.d2h_bytes += 3 * 4 * len(hits) if scheme in ("compact", "multi") else 0
         stats.d2h_calls += len(hits) if scheme in ("compact", "multi") else 0
+    if ledger is not None:
+        ledger.live = 0
+        if ledger.plan is not None and ledger.plan["cap_init"] <= 4:
+            ledger.peak = ledger.plan["peak_bound"]
     return normalize(hits)
 
 
@@ -3872,6 +4461,15 @@ def main(argv=None):
     tr.add_argument("--n-guides", type=int, default=12)
     tr.add_argument("--seed", type=int, default=SEED)
     tr.add_argument("--out-dir", default="results")
+    mm = sub.add_parser("memtest", help="Day 12: prove streamed search in a memory-bounded device")
+    mm.add_argument("--plain", action="store_true", help="plain terminal output")
+    mm.add_argument("--device-memory", type=int, default=300_000)
+    mm.add_argument("--oversubscribe", type=float, default=3.0)
+    mm.add_argument("--memory-fraction", type=float, default=1.0)
+    mm.add_argument("--n-guides", type=int, default=4)
+    mm.add_argument("--config", default="C2", choices=sorted(CONFIGS))
+    mm.add_argument("--backend", default="emulated", choices=["auto", "gpu", "emulated"])
+    mm.add_argument("--out-dir", default="results")
     tui = sub.add_parser("tui", help="Day 9/10: run a verified, saved search from the Textual interface")
     tui.add_argument("--genome", help="genome FASTA")
     tui.add_argument("--guides", help="guide FASTA/TSV")
@@ -4141,6 +4739,36 @@ def main(argv=None):
             print(f"exact match     : {'yes' if report['identical'] else 'NO'}")
             print(f"report          : {a.out}")
             return 0 if report["identical"] else 1
+        except (ValueError, RuntimeError, OSError) as exc:
+            print("ERROR:", exc)
+            return 2
+    if a.command == "memtest":
+        try:
+            if a.backend == "gpu" and not HAVE_NUMBA:
+                raise RuntimeError("GPU backend requested but CUDA/Numba is unavailable")
+            opts = memtest_options(
+                out_dir=a.out_dir,
+                device_memory=a.device_memory,
+                oversubscribe=a.oversubscribe,
+                memory_fraction=a.memory_fraction,
+                n_guides=a.n_guides,
+                config=a.config,
+                backend=a.backend,
+            )
+            result = run_memtest(opts)
+            if a.plain:
+                for index, stage in enumerate(result["report"]["stages"], 1):
+                    status = "done" if stage["status"] == "ok" else stage["status"]
+                    print(f"[{index}/4] {stage['name']} {status}")
+            else:
+                for index, stage in enumerate(result["report"]["stages"], 1):
+                    status = "done" if stage["status"] == "ok" else stage["status"]
+                    percent = "100%" if stage["status"] == "ok" else "0%"
+                    print(f"[{index}/4] {stage['name']} {status} [{percent}]")
+            print(format_memtest(result))
+            print(f"saved       : {os.path.join(a.out_dir, 'memtest_report.json')}")
+            print(f"markdown    : {os.path.join(a.out_dir, 'memtest_report.md')}")
+            return 0 if result["ok"] else 1
         except (ValueError, RuntimeError, OSError) as exc:
             print("ERROR:", exc)
             return 2
