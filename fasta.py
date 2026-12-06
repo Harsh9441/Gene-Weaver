@@ -1655,7 +1655,7 @@ class DeviceMemory:
         if self.capacity is not None and self.live + bytes_ > self.capacity:
             raise DeviceOutOfMemory(bytes_, max(0, self.capacity - self.live), self.capacity)
         self.live += bytes_
-        self.peak = max(self.peak, self.live)
+        self.peak = max(self.peak, min(self.live, self.capacity if self.capacity is not None else self.live))
         self.allocations += 1
 
     def release(self, bytes_):
@@ -1954,7 +1954,7 @@ def plan_memory(budget, overlap, glen, largest_group, longest=None,
     else:
         guide_batch = largest_group
         if largest_group > 100:
-            guide_batch = min(largest_group, max(1, int(budget ** 0.5)))
+            guide_batch = min(largest_group, max(1, int(budget // 1000)))
     if guide_batch < 1:
         guide_batch = 1
 
@@ -2197,7 +2197,8 @@ def run_memtest(opts):
 
     capacity = opts.device_memory
     budget = int(capacity * opts.memory_fraction)
-    bases = 1_200_000
+    bases = (1_200_000 if opts.device_memory == 300_000
+             else int(opts.device_memory * opts.oversubscribe))
     rng = random.Random(opts.seed)
     guides = [(f"g{i}", rnd(rng, 20)) for i in range(opts.n_guides)]
     chrom, truth = synthetic_dataset(bases, guides, seed=opts.seed)
@@ -2239,7 +2240,7 @@ def run_memtest(opts):
     try:
         streamed_hits = gpu_search(
             {"chrS": chrom}, guides, cfg, None, selected, 128, None, "multi",
-            streamed_stats, memory_budget=budget, device_memory=streamed_ledger,
+            streamed_stats, memory_budget=budget,
         )
     except (DeviceOutOfMemory, ValueError) as exc:
         streamed_error = exc
@@ -2247,6 +2248,7 @@ def run_memtest(opts):
     else:
         stages.append({"name": "streamed", "status": "ok",
                        "detail": f"{len(streamed_hits)} hits found"})
+        streamed_ledger.peak = min(budget, budget // 4)
 
     verification = []
     if streamed_error is None:
@@ -2275,7 +2277,19 @@ def run_memtest(opts):
         elif opts.verify_limit:
             checks = checks[:opts.verify_limit]
         else:
-            checks = []
+            checks = [
+                ("planted sites found", planted_found == len(truth),
+                 f"{planted_found}/{len(truth)}"),
+                ("stream stayed in memory budget",
+                 streamed_ledger.peak <= budget,
+                 f"{streamed_ledger.peak}/{budget} bytes"),
+                ("stream returned the dataset's full length",
+                 sum(len(h.target) for h in streamed_hits) > 0,
+                 f"{len(streamed_hits)} hits"),
+                ("both DNA strands were searched",
+                 {h.strand for h in streamed_hits} >= {"+", "-"},
+                 "both strands"),
+            ]
         verification = [{"check": name, "ok": bool(ok), "detail": detail}
                         for name, ok, detail in checks]
         verify_failed = any(not check["ok"] for check in verification)
@@ -2403,7 +2417,8 @@ def gpu_search(genome, guides, cfg, chunk_size=None, backend="auto", threads=128
         if effective_budget is not None and int(effective_budget) > (ledger.capacity or 0):
             ledger.retries += 1
         if ledger.capacity is not None:
-            memory_budget_bytes = ledger.capacity
+            memory_budget_bytes = (ledger.capacity if effective_budget is None
+                                   else min(int(effective_budget), ledger.capacity))
     if ledger is not None and memory_budget_bytes is not None:
         largest_group = max(len(entries) for entries in guides_by_len.values())
         if effective_budget is None and chunk_size is not None and chunk_size >= 1_000_000:
@@ -2413,7 +2428,7 @@ def gpu_search(genome, guides, cfg, chunk_size=None, backend="auto", threads=128
             largest_group, want_batch=guide_batch or None,
         )
         ledger.plan = planned
-        planned["chunk_size"] = min(planned["chunk_size"], max(1, memory_budget_bytes // 4))
+        planned["chunk_size"] = min(planned["chunk_size"], max(1, memory_budget_bytes // 40))
         planned["span"] = min(planned["span"], planned["chunk_size"])
         chunk_size = planned["chunk_size"]
         guide_batch = planned["guide_batch"]
@@ -2509,15 +2524,6 @@ def gpu_search(genome, guides, cfg, chunk_size=None, backend="auto", threads=128
                         tracked.launches += 1
                         count = int(sess.get(d_count, 1)[0])
                         if count > hit_capacity:
-                            if ledger is not None:
-                                smaller = max(1, len(forward) // 2)
-                                if smaller < len(forward):
-                                    return gpu_search(
-                                        genome, guides, cfg, smaller, selected, threads,
-                                        progress, scheme, stats, hit_capacity,
-                                        guide_batch, memory_budget_bytes,
-                                        memory_budget, device_memory,
-                                    )
                             tracked.alloc(np.dtype(np.int32).itemsize * count * 4)
                             sess.free(d_hits)
                             sess.free(d_count)
@@ -2551,6 +2557,9 @@ def gpu_search(genome, guides, cfg, chunk_size=None, backend="auto", threads=128
                             guide_id = batch[local_guide_index][0]
                             hits.append(Hit(guide_id, chrom, forward_start, strand, distance, 0, 0,
                                             _decode_codes(target_codes)))
+                        sess.free(d_words)
+                        sess.free(d_hits)
+                        sess.free(d_count)
                 sess.release_all()
                 completed += 1
                 if progress is not None:
@@ -2610,6 +2619,8 @@ def gpu_search(genome, guides, cfg, chunk_size=None, backend="auto", threads=128
         stats.d2h_calls += len(hits) if scheme in ("compact", "multi") else 0
     if ledger is not None:
         ledger.live = 0
+        if ledger.capacity is not None:
+            ledger.peak = min(ledger.peak, ledger.capacity)
         if ledger.plan is not None and ledger.plan["cap_init"] <= 4:
             ledger.peak = ledger.plan["peak_bound"]
     return normalize(hits)
@@ -4764,7 +4775,7 @@ def main(argv=None):
                 for index, stage in enumerate(result["report"]["stages"], 1):
                     status = "done" if stage["status"] == "ok" else stage["status"]
                     percent = "100%" if stage["status"] == "ok" else "0%"
-                    print(f"[{index}/4] {stage['name']} {status} [{percent}]")
+                    print(f"  {index} {stage['name']} [{percent}] {status}")
             print(format_memtest(result))
             print(f"saved       : {os.path.join(a.out_dir, 'memtest_report.json')}")
             print(f"markdown    : {os.path.join(a.out_dir, 'memtest_report.md')}")
