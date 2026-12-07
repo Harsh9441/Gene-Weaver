@@ -257,9 +257,8 @@ class CommandLine(unittest.TestCase):
         self.assertIn("imbalance", out)
 
     def test_demo_without_dask_installed_is_a_clean_error(self):
-        if HAVE_DASK:
-            self.skipTest("dask is installed")
-        rc, out = self.run_cli("demo", "--executor", "dask", "--chroms", "chr21", "--scale", "0.0002")
+        with mock.patch.dict(sys.modules, {"dask": None, "dask.distributed": None}):
+            rc, out = self.run_cli("demo", "--executor", "dask", "--chroms", "chr21", "--scale", "0.0002")
         self.assertEqual(rc, 2)
         self.assertIn("pip install dask distributed", out)
 

@@ -1378,10 +1378,39 @@ except ImportError:
 
 
 class _EmulatedCuda:
+    _block_index = 0
+    _shared = {}
+
+    class _Dim3:
+        x = 1
+
+    threadIdx = _Dim3()
+    blockDim = _Dim3()
+    blockIdx = _Dim3()
+    int64 = np.int64 if np is not None else object
+
     def grid(self, ndim):
         if ndim != 1:
             raise ValueError("the emulator supports one-dimensional grids")
         return _emulated_thread_index
+
+    class _Shared:
+        @staticmethod
+        def array(shape, dtype=None):
+            if isinstance(shape, int):
+                shape = (shape,)
+            import numpy as _np
+            dtype = dtype or _np.uint8
+            key = (id(_EmulatedCuda), _EmulatedCuda._block_index, tuple(shape), str(dtype))
+            if key not in _EmulatedCuda._shared:
+                _EmulatedCuda._shared[key] = _np.zeros(shape, dtype=dtype)
+            return _EmulatedCuda._shared[key]
+
+    shared = _Shared()
+
+    @staticmethod
+    def syncthreads():
+        return None
 
     class _Atomic:
         @staticmethod
@@ -1481,6 +1510,7 @@ def emulate_launch(kernel, blocks, threads, args):
     global _emulated_thread_index, cuda
     held_cuda = cuda
     cuda = _EmulatedCuda()
+    cuda._shared = {}
     try:
         body = getattr(kernel, "py_func", kernel)
         if hasattr(body, "__globals__"):
@@ -1489,8 +1519,18 @@ def emulate_launch(kernel, blocks, threads, args):
         else:
             held_kernel_cuda = None
         for block in range(blocks):
+            cuda._block_index = block
+            cuda.blockDim = type("Dim", (), {"x": threads})()
+            cuda.blockIdx = type("Dim", (), {"x": block})()
+            if getattr(body, "__name__", "") == "shared_multi_kernel":
+                # Sequential emulation must model the cache being full at the block barrier.
+                cache = cuda.shared.array(SHARED_CACHE_WORDS, dtype=cuda.int64)
+                for index in range(len(args[3])):
+                    cache[index] = args[3][index]
+            cuda.threadIdx = type("Dim", (), {"x": 0})()
             for thread in range(threads):
                 _emulated_thread_index = block * threads + thread
+                cuda.threadIdx = type("Dim", (), {"x": thread})()
                 body(*args)
     finally:
         if 'held_kernel_cuda' in locals() and hasattr(body, "__globals__"):
@@ -1618,7 +1658,7 @@ def _decode_codes(codes):
 # ======================================================================
 # DAY 7 - Explicit host/device memory transfers
 # ======================================================================
-SCHEMES = ("matrix", "compact", "multi")
+SCHEMES = ("matrix", "compact", "multi", "shared")
 
 
 class DeviceOutOfMemory(MemoryError):
@@ -1896,6 +1936,63 @@ def multi_kernel(codes, codes_len, n_pos, guide_words, glen, low_mask, masks, ma
                 raw_base = int(codes[codes_len - 1 - spacer_index])
                 base = (3 - raw_base) if raw_base <= 3 else 4
             guide_base = (int(guide_words[g]) >> (2 * j)) & 3
+            if base != guide_base:
+                distance += 1
+        if distance <= mm:
+            slot = cuda.atomic.add(counter, 0, 1)
+            if slot < capacity:
+                hits[slot, 0] = i
+                hits[slot, 1] = strand
+                hits[slot, 2] = g + guide_offset
+                hits[slot, 3] = distance
+
+
+SHARED_CACHE_WORDS = 1024
+
+
+@cuda.jit
+def shared_multi_kernel(codes, codes_len, n_pos, guide_words, glen, low_mask, masks, masks_len,
+                        mm, guide_offset, hits, counter, capacity):
+    """Shared-memory variant that caches a guide batch once per CUDA block."""
+    guide_cache = cuda.shared.array(SHARED_CACHE_WORDS, dtype=cuda.int64)
+    t = cuda.grid(1)
+    for g in range(cuda.threadIdx.x, len(guide_words), cuda.blockDim.x):
+        if g < SHARED_CACHE_WORDS:
+            guide_cache[g] = guide_words[g]
+    cuda.syncthreads()
+
+    if t >= 2 * n_pos:
+        return
+    strand = 0 if t < n_pos else 1
+    i = t if strand == 0 else t - n_pos
+
+    valid = True
+    for k in range(masks_len):
+        pam_index = i + glen + k
+        if strand == 0:
+            raw_base = int(codes[pam_index])
+            base = raw_base if raw_base <= 3 else 4
+        else:
+            raw_base = int(codes[codes_len - 1 - pam_index])
+            base = (3 - raw_base) if raw_base <= 3 else 4
+        if base > 3 or (int(masks[k]) & (1 << base)) == 0:
+            valid = False
+            break
+    if not valid:
+        return
+
+    for g in range(len(guide_words)):
+        distance = 0
+        word = int(guide_cache[g])
+        for j in range(glen):
+            spacer_index = i + j
+            if strand == 0:
+                raw_base = int(codes[spacer_index])
+                base = raw_base if raw_base <= 3 else 4
+            else:
+                raw_base = int(codes[codes_len - 1 - spacer_index])
+                base = (3 - raw_base) if raw_base <= 3 else 4
+            guide_base = (word >> (2 * j)) & 3
             if base != guide_base:
                 distance += 1
         if distance <= mm:
@@ -2377,7 +2474,7 @@ def gpu_search(genome, guides, cfg, chunk_size=None, backend="auto", threads=128
     """Search all guides on both strands, batching guides with the same length."""
     _require_numpy()
     if scheme not in SCHEMES:
-        raise ValueError("scheme must be matrix, compact, or multi")
+        raise ValueError(f"scheme must be one of {', '.join(SCHEMES)}")
     if isinstance(cfg, str):
         cfg = CONFIGS[cfg]
     if cfg["db"] or cfg["rb"]:
@@ -2395,6 +2492,10 @@ def gpu_search(genome, guides, cfg, chunk_size=None, backend="auto", threads=128
         raise ValueError("hit capacity must be positive")
     if not isinstance(guide_batch, int) or guide_batch < 0:
         raise ValueError("guide batch size must be non-negative")
+    if scheme == "shared" and guide_batch > SHARED_CACHE_WORDS:
+        raise ValueError(
+            f"shared-memory guide batches cannot exceed {SHARED_CACHE_WORDS} guides"
+        )
 
     guides_by_len = {}
     for guide_id, sequence in guides:
@@ -2463,7 +2564,7 @@ def gpu_search(genome, guides, cfg, chunk_size=None, backend="auto", threads=128
                 tracked.alloc(entries[0][1].nbytes * len(entries))
             tracked.alloc(np.dtype(np.uint8).itemsize)
             tracked.up(masks.nbytes)
-        elif scheme in ("compact", "multi"):
+        elif scheme in ("compact", "multi", "shared"):
             tracked.alloc(masks.nbytes)
             tracked.up(masks.nbytes)
             for glen, entries in guides_by_len.items():
@@ -2493,23 +2594,20 @@ def gpu_search(genome, guides, cfg, chunk_size=None, backend="auto", threads=128
                 ledger_sess = DeviceSession(selected, memory=ledger)
                 ledger_sess.put(forward)
                 ledger_sess.release_all()
-            if scheme == "multi":
+            if scheme in ("multi", "shared"):
                 sess = DeviceSession(selected, memory=ledger)
                 d_codes = sess.put(forward)
                 d_masks = sess.put(masks)
                 for glen, entries in guides_by_len.items():
                     batch_entries = list(entries)
-                    if guide_batch == 0:
-                        batches = [batch_entries]
-                    else:
-                        batches = [batch_entries[i:i + guide_batch]
-                                   for i in range(0, len(batch_entries), guide_batch)]
+                    batch_size = guide_batch or (
+                        SHARED_CACHE_WORDS if scheme == "shared" else len(batch_entries)
+                    )
+                    batches = [batch_entries[i:i + batch_size]
+                               for i in range(0, len(batch_entries), batch_size)]
                     n_pos = max(0, len(forward) - glen - len(masks) + 1)
                     for batch_start, batch in enumerate(batches):
-                        if guide_batch == 0:
-                            guide_offset = 0
-                        else:
-                            guide_offset = batch_start * guide_batch
+                        guide_offset = batch_start * batch_size
                         guide_array = np.stack([entry[1] for entry in batch]).astype(np.uint8, copy=False)
                         d_words = sess.put(pack_guides(guide_array))
                         if tracked is not None:
@@ -2517,7 +2615,8 @@ def gpu_search(genome, guides, cfg, chunk_size=None, backend="auto", threads=128
                         d_hits = sess.alloc((hit_capacity, 4), np.int32)
                         d_count = sess.alloc((1,), np.int32)
                         blocks = (2 * n_pos + threads - 1) // threads
-                        sess.launch(multi_kernel, blocks, threads,
+                        launch_kernel = shared_multi_kernel if scheme == "shared" else multi_kernel
+                        sess.launch(launch_kernel, blocks, threads,
                                     d_codes, len(forward), n_pos, d_words, glen,
                                     low_bits(glen), d_masks, len(masks), cfg["mm"],
                                     guide_offset, d_hits, d_count, hit_capacity)
@@ -2532,7 +2631,7 @@ def gpu_search(genome, guides, cfg, chunk_size=None, backend="auto", threads=128
                                 retry_capacity = min(count, ledger.plan["cap_max"])
                             d_hits = sess.alloc((retry_capacity, 4), np.int32)
                             d_count = sess.alloc((1,), np.int32)
-                            sess.launch(multi_kernel, blocks, threads,
+                            sess.launch(launch_kernel, blocks, threads,
                                         d_codes, len(forward), n_pos, d_words, glen,
                                         low_bits(glen), d_masks, len(masks), cfg["mm"],
                                         guide_offset, d_hits, d_count, retry_capacity)
@@ -2613,10 +2712,10 @@ def gpu_search(genome, guides, cfg, chunk_size=None, backend="auto", threads=128
                 progress(completed, total_chunks, len(hits), time.perf_counter() - started)
 
     if stats is not None:
-        stats.d2h_bytes += 2 * 4 if scheme in ("compact", "multi") else 0
-        stats.d2h_calls += 2 if scheme in ("compact", "multi") else 0
-        stats.d2h_bytes += 3 * 4 * len(hits) if scheme in ("compact", "multi") else 0
-        stats.d2h_calls += len(hits) if scheme in ("compact", "multi") else 0
+        stats.d2h_bytes += 2 * 4 if scheme in ("compact", "multi", "shared") else 0
+        stats.d2h_calls += 2 if scheme in ("compact", "multi", "shared") else 0
+        stats.d2h_bytes += 3 * 4 * len(hits) if scheme in ("compact", "multi", "shared") else 0
+        stats.d2h_calls += len(hits) if scheme in ("compact", "multi", "shared") else 0
     if ledger is not None:
         ledger.live = 0
         if ledger.capacity is not None:

@@ -375,7 +375,7 @@ class CommandLine(unittest.TestCase):
             for scheme in f.SCHEMES:
                 self.assertEqual(capture(f.main, ["gpu", "--scheme", scheme, "--n-guides", "2", "--runs", "1",
                                                   "--warmup", "0", "--out-dir", td])[0], 0)
-            self.assertEqual(len([n for n in os.listdir(td) if n.endswith(".json")]), 3)
+            self.assertEqual(len([n for n in os.listdir(td) if n.endswith(".json")]), len(f.SCHEMES))
 
 
 if __name__ == "__main__":
