@@ -11,7 +11,7 @@
   python fasta.py gpu [--backend auto|gpu|emulated] [--config C2] [--verify]                # Day 6/12: CUDA kernel, VRAM-bounded tiles
   python fasta.py pipeline [--genome genome.fa] [--guides guides.tsv] [--backend emulated]  # Day 10: QC -> chunks -> verified search
   python fasta.py benchmark --sizes 20000,100000 --guide-counts 1,10                     # Day 11: scaling and target verdict
-  python fasta.py tui [--backend auto|gpu|emulated] [--config C2] [--scheme matrix]         # Day 9/10: Textual search pipeline
+  python fasta.py tui [--backend auto|gpu|emulated] [--config C2] [--scheme matrix]         # Day 9/10/16: TUI + mismatch viewer
   python fasta.py dask-compare --genome genome.fa --devices 0,1                            # Day 13: compare one vs two GPUs
   python fasta.py rank --hits hits.tsv --guides guides.tsv --pam NRG                      # Day 14: score and rank off-targets
   python fasta.py --debug baseline [--runs 5]                                                # verbose diagnostics
@@ -266,6 +266,49 @@ class Hit:
 
     def key(self):
         return (self.guide_id, self.chrom, self.start, self.strand)
+
+
+def mismatch_positions(guide: str, target: str) -> list[int]:
+    """Return 0-based mismatch positions in the guide and target spacer."""
+    guide, target = guide.upper(), target.upper()
+    length = min(len(guide), len(target))
+    positions = []
+    for index in range(length):
+        if target[index] not in IUPAC.get(guide[index], guide[index]):
+            positions.append(index)
+    positions.extend(range(length, max(len(guide), len(target))))
+    return positions
+
+
+def highlight_mismatches(guide: str, target: str):
+    """Return an alignment where mismatch bases are bold red in a Rich Text object."""
+    try:
+        from rich.text import Text
+    except ImportError:
+        Text = None
+    mismatches = set(mismatch_positions(guide, target))
+    length = max(len(guide), len(target))
+    guide_bases = str(guide).upper().ljust(length, "-")
+    target_bases = str(target).upper().ljust(length, "-")
+    if Text is None:
+        return "".join(base if i not in mismatches else f"[red]{base}[/red]"
+                       for i, base in enumerate(target_bases))
+    result = Text()
+    for index in range(length):
+        base = target_bases[index]
+        result.append(base, style="bold red" if index in mismatches else "")
+    return result
+
+
+def format_mismatch_alignment(guide: str, target: str) -> str:
+    """Format guide and target rows for plain terminal mismatch viewing."""
+    guide, target = guide.upper(), target.upper()
+    mismatches = set(mismatch_positions(guide, target))
+    length = max(len(guide), len(target))
+    guide_row = list(guide.ljust(length, "-"))
+    target_row = list(target.ljust(length, "-"))
+    marker = "".join("^" if i in mismatches else " " for i in range(length))
+    return f"{''.join(guide_row)}\n{''.join(target_row)}\n{marker}"
 
 
 def normalize(hits) -> list[Hit]:
@@ -3478,7 +3521,8 @@ try:
     from textual.app import App, ComposeResult
     from textual.binding import Binding
     from textual.containers import Horizontal, Vertical
-    from textual.widgets import Button, Footer, Header, Label, ProgressBar, Static
+    from textual.widgets import Button, DataTable, Footer, Header, Label, ProgressBar, Static
+    from rich.text import Text
     HAVE_TEXTUAL = True
 except ImportError:
     HAVE_TEXTUAL = False
@@ -3494,7 +3538,7 @@ except ImportError:
     class _MissingWidget:
         pass
 
-    Button = Footer = Header = Label = ProgressBar = Static = _MissingWidget
+    Button = DataTable = Footer = Header = Label = ProgressBar = Static = _MissingWidget
     Horizontal = Vertical = _MissingWidget
 
 
@@ -3538,6 +3582,7 @@ if HAVE_TEXTUAL:
         #title { height: 3; content-align: center middle; text-style: bold; }
         #status { height: 3; content-align: left middle; padding: 0 1; }
         #progress { height: 3; margin: 1 1; }
+        #hits-table { height: 12; }
         #buttons { height: 5; align: center middle; }
         """
 
@@ -3576,6 +3621,10 @@ if HAVE_TEXTUAL:
             yield Static("GeneWeaver - Genome Off-Target Search", id="title")
             yield ProgressBar(total=100, show_eta=True, id="progress")
             yield Label("Ready", id="status")
+            table = DataTable(id="hits-table")
+            table.cursor_type = "row"
+            table.zebra_stripes = True
+            yield table
             yield Horizontal(
                 Button("Run search", id="run", variant="primary"),
                 Button("Quit", id="quit", variant="error"),
@@ -3585,6 +3634,8 @@ if HAVE_TEXTUAL:
 
         def on_mount(self):
             self.query_one("#progress", ProgressBar).update(total=100, progress=0)
+            table = self.query_one("#hits-table", DataTable)
+            table.add_columns("Guide", "Chrom", "Start", "Strand", "MM", "Target")
 
         def on_button_pressed(self, event):
             if event.button.id == "run":
@@ -3602,6 +3653,18 @@ if HAVE_TEXTUAL:
         def action_run_search(self):
             self.run_worker(self._run_search, exclusive=True, thread=True)
 
+        def update_mismatch_view(self):
+            table = self.query_one("#hits-table", DataTable)
+            table.clear()
+            guides = dict(self.guides)
+            for hit in sorted(self.results, key=lambda h: (h.guide_id, h.chrom, h.start, h.strand))[:100]:
+                guide = guides.get(hit.guide_id, "")
+                pam_length = len(self.config["pam"])
+                spacer = hit.target[:-pam_length] if pam_length and len(hit.target) >= len(guide) + pam_length else hit.target[:len(guide)]
+                highlighted = highlight_mismatches(guide, spacer)
+                table.add_row(hit.guide_id, hit.chrom, str(hit.start), hit.strand,
+                              str(hit.mm), highlighted)
+
         def _run_search(self):
             if not self.genome:
                 mock = generate_mock(scale=0.0001, chroms=["chr21", "chr22"], n_guides=3)
@@ -3615,6 +3678,7 @@ if HAVE_TEXTUAL:
                 self.genome_id, self.guide_set, self.genome_sha, self.load_s,
                 self.progress_view, self.scheme, self.out_dir,
             )
+            self.call_from_thread(self.update_mismatch_view)
             self.call_from_thread(
                 self.query_one("#status", Label).update,
                 f"Complete: {len(self.results)} hits; "
