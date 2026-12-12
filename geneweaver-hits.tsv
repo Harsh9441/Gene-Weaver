@@ -1,0 +1,5 @@
+guide_id	chrom	start	strand	mm	db	rb	target
+guide_alpha	chrDemo	4	+	0	0	0	ACGTACGTACGTACGTACGTAGG
+guide_alpha	chrDemo	59	+	0	0	0	ACGTACGTACGTACGTACGTAGG
+guide_beta	chrDemo	27	-	1	0	0	GCTAGCTAGCTAGCTAGCTGGGG
+guide_beta	chrDemo	32	+	0	0	0	GCTAGCTAGCTAGCTAGCTATGG
