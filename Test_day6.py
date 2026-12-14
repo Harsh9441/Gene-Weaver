@@ -180,6 +180,8 @@ class Backends(unittest.TestCase):
             self.assertEqual(f.gpu_backend("auto"), "emulated")                  # a broken driver falls back, not crashes
 
     def test_without_numba_the_decorator_still_works_but_cannot_launch(self):
+        if not hasattr(f, "_NoNumbaCuda"):
+            self.skipTest("Numba is installed; the no-Numba fallback is inactive")
         stub = f._NoNumbaCuda()
 
         def kernel(x):
@@ -325,7 +327,8 @@ class RecordsAndCommand(unittest.TestCase):
 
     def test_command_runs_records_and_shares_the_log_with_the_baseline(self):
         with tempfile.TemporaryDirectory() as td:
-            gpu = ["gpu", "--n-guides", "3", "--runs", "2", "--warmup", "0", "--out-dir", td, "--verify"]
+            gpu = ["gpu", "--backend", "emulated", "--n-guides", "3", "--runs", "2",
+                   "--warmup", "0", "--out-dir", td, "--verify"]
             rc, text = capture(f.main, gpu)
             self.assertEqual(rc, 0, text)
             for part in ("Day 6 - first CUDA kernel", "100%", "planted sites found", "identical to the Day 5 pure-Python baseline"):

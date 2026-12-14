@@ -14,6 +14,7 @@
   python fasta.py tui [--backend auto|gpu|emulated] [--config C2] [--scheme matrix]         # Day 9/10/16: TUI + mismatch viewer
   python fasta.py dask-compare --genome genome.fa --devices 0,1                            # Day 13: compare one vs two GPUs
   python fasta.py rank --hits hits.tsv --guides guides.tsv --pam NRG                      # Day 14: score and rank off-targets
+  python fasta.py web                                                                     # start the local browser interface
   python fasta.py --debug baseline [--runs 5]                                                # verbose diagnostics
   python fasta.py baseline --debug [--runs 5]                                                # same, flag after command
   GENEWEAVER_DEBUG=1 python fasta.py selftest                                                # enable diagnostics via environment
@@ -4512,6 +4513,7 @@ def main(argv=None):
     ap.add_argument("-d", "--debug", action="store_true", help="print diagnostic details to stderr")
     sub = ap.add_subparsers(dest="command")
     sub.add_parser("selftest", aliases=["test"], help="run all Day 1 and Day 2 tests")
+    sub.add_parser("web", help="start the local GeneWeaver browser interface")
     r = sub.add_parser("rules", help="Day 1: print the benchmark rules (or write them to a file)")
     r.add_argument("--out", help="write the rules to this Markdown file instead of printing")
     s = sub.add_parser("setup", help="Day 1: create the project folders, rules document and manifest template")
@@ -4686,6 +4688,11 @@ def main(argv=None):
     if debug:
         source = "command-line flag" if a.debug else "GENEWEAVER_DEBUG"
         debug_log(f"enabled by {source}; command={a.command}")
+    if a.command == "web":
+        sys.modules["fasta"] = sys.modules[__name__]
+        from web_app import main as web_main
+        web_main()
+        return 0
     if a.command in ("selftest", "test"):
         debug_log("starting built-in self-test")
         result = selftest()

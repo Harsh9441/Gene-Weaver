@@ -3,10 +3,13 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import tempfile
 import time
+from contextlib import redirect_stdout
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import StringIO
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -21,7 +24,181 @@ MAX_MISMATCH_BP = 250_000
 MAX_BULGE_BP = 5_000
 MAX_BULGE_GUIDES = 5
 MAX_RETURNED_HITS = 250
+MAX_VERIFY_BP = 25_000
+MAX_WEB_CHUNKS = 1_000
+MAX_MOCK_SCALE = 0.00005
+MAX_MOCK_GUIDES = 5
+MAX_MOCK_CHROMOSOMES = 3
 
+
+def _text(payload: dict, key: str, required: bool = True) -> str:
+    value = payload.get(key, "")
+    if not isinstance(value, str):
+        raise ValueError(f"{key} must be text.")
+    if required and not value.strip():
+        raise ValueError(f"Provide {key} sequence text.")
+    return value
+
+
+def _positive_int(payload: dict, key: str, default: int, maximum: int) -> int:
+    value = payload.get(key, default)
+    if type(value) is not int or not 1 <= value <= maximum:
+        raise ValueError(f"{key} must be an integer from 1 to {maximum:,}.")
+    return value
+
+
+def _read_genome_text(text: str) -> dict[str, str]:
+    with tempfile.TemporaryDirectory(prefix="geneweaver-web-") as temp_dir:
+        path = Path(temp_dir) / "genome.fa"
+        path.write_text(text, encoding="utf-8")
+        return engine.read_genome(str(path), parser="builtin")
+
+
+def _read_guide_text(text: str) -> list[tuple[str, str]]:
+    with tempfile.TemporaryDirectory(prefix="geneweaver-web-") as temp_dir:
+        suffix = ".fa" if text.lstrip().startswith(">") else ".tsv"
+        path = Path(temp_dir) / f"guides{suffix}"
+        path.write_text(text, encoding="utf-8")
+        return engine.read_guides_any(str(path), parser="builtin")
+
+
+def run_tool(payload: dict) -> dict:
+    """Run a bounded, explicit set of local workflows without executing shell commands."""
+    if not isinstance(payload, dict):
+        raise ValueError("Tool request must be a JSON object.")
+    action = payload.get("action")
+    if not isinstance(action, str):
+        raise ValueError("Choose a supported browser tool.")
+    if action == "rules":
+        return {"action": action, "output": engine.rules_markdown()}
+    if action == "selftest":
+        output = StringIO()
+        with redirect_stdout(output):
+            exit_code = engine.selftest()
+        return {"action": action, "ok": exit_code == 0, "output": output.getvalue()}
+
+    if action == "mockgenome":
+        scale = payload.get("scale", 0.00001)
+        if isinstance(scale, bool) or not isinstance(scale, (int, float)):
+            raise ValueError("scale must be a positive number.")
+        if scale <= 0 or scale > MAX_MOCK_SCALE or not math.isfinite(scale):
+            raise ValueError(f"scale must be greater than 0 and no more than {MAX_MOCK_SCALE}.")
+        n_guides = _positive_int(payload, "n_guides", 3, MAX_MOCK_GUIDES)
+        seed = payload.get("seed", engine.SEED)
+        if type(seed) is not int:
+            raise ValueError("seed must be an integer.")
+        raw_chroms = payload.get("chroms", "chr21,chr22")
+        if not isinstance(raw_chroms, str):
+            raise ValueError("chroms must be comma-separated text.")
+        chroms = [name.strip() for name in raw_chroms.split(",") if name.strip()]
+        if not chroms or len(chroms) > MAX_MOCK_CHROMOSOMES:
+            raise ValueError(f"Choose between 1 and {MAX_MOCK_CHROMOSOMES} chromosomes.")
+        mock = engine.generate_mock(
+            scale=scale,
+            chroms=chroms,
+            seed=seed,
+            n_guides=n_guides,
+            copies=2,
+            max_mm=3,
+            bulge_copies=1,
+        )
+        genome_lines = []
+        for name, sequence in mock["genome"].items():
+            sequence_text = sequence.decode()
+            genome_lines.append(f">{name}")
+            genome_lines.extend(
+                sequence_text[offset:offset + 80]
+                for offset in range(0, len(sequence_text), 80)
+            )
+        genome = "\n".join(genome_lines) + "\n"
+        guides = "".join(f"{guide_id}\t{sequence}\n" for guide_id, sequence in mock["guides"])
+        return {
+            "action": action,
+            "stats": mock["stats"],
+            "planted_sites": len(mock["truth"]),
+            "genome_fasta": genome,
+            "guides_tsv": guides,
+        }
+
+    if action not in {"inspect", "chunks", "verify", "rank"}:
+        raise ValueError("Choose a supported browser tool.")
+
+    genome_text = _text(payload, "genome", required=action != "rank")
+    guides_text = _text(payload, "guides", required=action in {"verify", "rank"})
+    if len(genome_text) + len(guides_text) > MAX_REQUEST_BYTES:
+        raise ValueError("Combined sequence input is too large for the local web app.")
+    config_name = payload.get("config", "C2")
+    if not isinstance(config_name, str) or config_name not in engine.CONFIGS:
+        raise ValueError("Choose a supported search configuration.")
+    if action == "inspect":
+        with tempfile.TemporaryDirectory(prefix="geneweaver-web-") as temp_dir:
+            path = Path(temp_dir) / "genome.fa"
+            path.write_text(genome_text, encoding="utf-8")
+            return {"action": action, "report": engine.genome_report(str(path), parser="builtin")}
+
+    if action == "rank":
+        guides = _read_guide_text(guides_text)
+        raw_hits = payload.get("hits")
+        hit_fields = {"guide_id", "chrom", "start", "strand", "mm", "db", "rb", "target"}
+        if not isinstance(raw_hits, list) or len(raw_hits) > MAX_RETURNED_HITS:
+            raise ValueError("Rank up to 250 results from the current browser search.")
+        hits = []
+        for row in raw_hits:
+            if not isinstance(row, dict) or set(row) != hit_fields:
+                raise ValueError("Search results contain an invalid hit.")
+            if any(not isinstance(row[key], str) for key in ("guide_id", "chrom", "strand", "target")):
+                raise ValueError("Search results contain an invalid hit.")
+            if any(type(row[key]) is not int for key in ("start", "mm", "db", "rb")):
+                raise ValueError("Search results contain an invalid hit.")
+            if row["start"] < 0 or min(row["mm"], row["db"], row["rb"]) < 0 or row["strand"] not in ("+", "-"):
+                raise ValueError("Search results contain an invalid hit.")
+            hits.append(engine.Hit(**row))
+        if len(guides) > MAX_GUIDES:
+            raise ValueError(f"Use no more than {MAX_GUIDES} guides to rank browser results.")
+        guide_map = dict(guides)
+        ranked = engine.rank_off_targets(hits, guide_map, engine.CONFIGS[config_name]["pam"])
+        return {"action": action, "model": "MIT-like heuristic", "hits": ranked}
+
+    genome = _read_genome_text(genome_text)
+    genome_bp = sum(map(len, genome.values()))
+    if action == "chunks":
+        chunk_size = _positive_int(payload, "chunk_size", 10_000, 1_000_000)
+        guide_len = _positive_int(payload, "guide_len", 20, 25)
+        if sum(math.ceil(len(sequence) / chunk_size) for sequence in genome.values()) > MAX_WEB_CHUNKS:
+            raise ValueError(f"Chunk plans are limited to {MAX_WEB_CHUNKS:,} chunks.")
+        return {
+            "action": action,
+            "genome_bp": genome_bp,
+            "output": engine.format_chunk_plan(
+                [len(sequence) for sequence in genome.values()],
+                chunk_size,
+                engine.CONFIGS[config_name],
+                guide_len,
+                config_name,
+            ),
+        }
+
+    if action == "verify":
+        guides = _read_guide_text(guides_text)
+        config = engine.CONFIGS[config_name]
+        bp_limit = MAX_BULGE_BP if config["db"] or config["rb"] else MAX_VERIFY_BP
+        if genome_bp > bp_limit:
+            raise ValueError(f"Chunk verification is limited to {bp_limit:,} bp for {config_name}.")
+        if len(guides) > MAX_BULGE_GUIDES:
+            raise ValueError(f"Chunk verification is limited to {MAX_BULGE_GUIDES} guides.")
+        chunk_size = _positive_int(payload, "chunk_size", 10_000, 1_000_000)
+        if sum(math.ceil(len(sequence) / chunk_size) for sequence in genome.values()) > MAX_WEB_CHUNKS:
+            raise ValueError(f"Chunk verification is limited to {MAX_WEB_CHUNKS:,} chunks.")
+        chunked = engine.chunked_search(genome, guides, config, chunk_size)
+        reference = engine.oracle_search(genome, guides, config)
+        chunked_keys = {hit.key() for hit in chunked}
+        reference_keys = {hit.key() for hit in reference}
+        return {
+            "action": action,
+            "ok": chunked_keys == reference_keys,
+            "chunked_hits": len(chunked_keys),
+            "reference_hits": len(reference_keys),
+        }
 
 def analyze(payload: dict) -> dict:
     """Validate uploaded sequence text and run the matching GeneWeaver search."""
@@ -137,7 +314,8 @@ class GeneWeaverHandler(BaseHTTPRequestHandler):
             self._send_json(404, {"error": "Not found."})
 
     def do_POST(self) -> None:
-        if urlparse(self.path).path != "/api/search":
+        route = urlparse(self.path).path
+        if route not in {"/api/search", "/api/tool"}:
             self._send_json(404, {"error": "Not found."})
             return
         try:
@@ -148,8 +326,9 @@ class GeneWeaverHandler(BaseHTTPRequestHandler):
                 raise ValueError("Send the search request as JSON.")
             payload = json.loads(self.rfile.read(length))
             if not isinstance(payload, dict):
-                raise ValueError("Search request must be a JSON object.")
-            self._send_json(200, analyze(payload))
+                raise ValueError("Request must be a JSON object.")
+            result = analyze(payload) if route == "/api/search" else run_tool(payload)
+            self._send_json(200, result)
         except (ValueError, RuntimeError, OSError, UnicodeError, json.JSONDecodeError) as exc:
             self._send_json(400, {"error": str(exc)})
         except Exception:

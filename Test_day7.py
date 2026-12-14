@@ -362,13 +362,14 @@ class CommandLine(unittest.TestCase):
             self.assertEqual(rc, 0, text)
             self.assertIn("transfers   : compact scheme", text)
             self.assertIn("compact_kernel", text)
-            files = [n for n in os.listdir(td) if n.endswith("_cuda-emulated-compact.json")]
+            backend = f.gpu_backend("auto")
+            files = [n for n in os.listdir(td) if n.endswith(f"_cuda-{backend}-compact.json")]
             self.assertEqual(len(files), 1)
             with open(os.path.join(td, files[0])) as fh:
                 rec = json.load(fh)
             self.assertEqual(rec["scheme"], "compact")
             self.assertGreater(rec["transfers"]["h2d_bytes"], 0)
-            self.assertEqual(rec["implementation"], "cuda-emulated-compact")
+            self.assertEqual(rec["implementation"], f"cuda-{backend}-compact")
 
     def test_records_of_different_schemes_do_not_overwrite_each_other(self):
         with tempfile.TemporaryDirectory() as td:
