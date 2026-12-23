@@ -259,7 +259,10 @@ class CommandLine(unittest.TestCase):
             for part in ("Day 8 - multi-guide search, both strands", "multi_kernel", "per-guide results (both strands)",
                          "identical to the Day 5 pure-Python baseline", "planted sites found"):
                 self.assertIn(part, text)
-            files = [n for n in os.listdir(td) if n.endswith("_cuda-emulated-multi.json")]
+            files = [
+                n for n in os.listdir(td)
+                if n.endswith("_cuda-emulated-multi.json") or n.endswith("_cuda-gpu-multi.json")
+            ]
             self.assertEqual(len(files), 1)
             with open(os.path.join(td, files[0])) as fh:
                 rec = json.load(fh)

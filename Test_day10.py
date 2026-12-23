@@ -28,7 +28,7 @@ def rnd(rng, n):
 
 
 def small(td, **kw):
-    base = dict(out_dir=os.path.join(td, "run"), runs=1, warmup=0, n_guides=6)
+    base = dict(out_dir=os.path.join(td, "run"), runs=1, warmup=0, n_guides=6, backend="emulated")
     base.update(kw)
     return f.pipeline_options(**base)
 

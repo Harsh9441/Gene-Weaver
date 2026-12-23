@@ -1568,7 +1568,7 @@ def emulate_launch(kernel, blocks, threads, args):
             cuda.blockIdx = type("Dim", (), {"x": block})()
             if getattr(body, "__name__", "") == "shared_multi_kernel":
                 # Sequential emulation must model the cache being full at the block barrier.
-                cache = cuda.shared.array(SHARED_CACHE_WORDS, dtype=cuda.int64)
+                cache = cuda.shared.array(SHARED_CACHE_WORDS, dtype=np.int64)
                 for index in range(len(args[3])):
                     cache[index] = args[3][index]
             cuda.threadIdx = type("Dim", (), {"x": 0})()
@@ -1998,7 +1998,7 @@ SHARED_CACHE_WORDS = 1024
 def shared_multi_kernel(codes, codes_len, n_pos, guide_words, glen, low_mask, masks, masks_len,
                         mm, guide_offset, hits, counter, capacity):
     """Shared-memory variant that caches a guide batch once per CUDA block."""
-    guide_cache = cuda.shared.array(SHARED_CACHE_WORDS, dtype=cuda.int64)
+    guide_cache = cuda.shared.array(SHARED_CACHE_WORDS, dtype=np.int64)
     t = cuda.grid(1)
     for g in range(cuda.threadIdx.x, len(guide_words), cuda.blockDim.x):
         if g < SHARED_CACHE_WORDS:
@@ -2657,7 +2657,7 @@ def gpu_search(genome, guides, cfg, chunk_size=None, backend="auto", threads=128
                         if tracked is not None:
                             tracked.up(d_words.nbytes if hasattr(d_words, "nbytes") else d_words.size * d_words.itemsize)
                         d_hits = sess.alloc((hit_capacity, 4), np.int32)
-                        d_count = sess.alloc((1,), np.int32)
+                        d_count = sess.put(np.zeros((1,), dtype=np.int32))
                         blocks = (2 * n_pos + threads - 1) // threads
                         launch_kernel = shared_multi_kernel if scheme == "shared" else multi_kernel
                         sess.launch(launch_kernel, blocks, threads,
@@ -2674,7 +2674,7 @@ def gpu_search(genome, guides, cfg, chunk_size=None, backend="auto", threads=128
                             if ledger is not None and ledger.plan is not None:
                                 retry_capacity = min(count, ledger.plan["cap_max"])
                             d_hits = sess.alloc((retry_capacity, 4), np.int32)
-                            d_count = sess.alloc((1,), np.int32)
+                            d_count = sess.put(np.zeros((1,), dtype=np.int32))
                             sess.launch(launch_kernel, blocks, threads,
                                         d_codes, len(forward), n_pos, d_words, glen,
                                         low_bits(glen), d_masks, len(masks), cfg["mm"],

@@ -11,20 +11,20 @@ from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 import fasta as engine
 
 
 ROOT = Path(__file__).resolve().parent
 PAGE = ROOT / "web" / "index.html"
-MAX_REQUEST_BYTES = 2_000_000
+MAX_REQUEST_BYTES = 25_000_000
 MAX_GUIDES = 100
 MAX_MISMATCH_BP = 250_000
 MAX_BULGE_BP = 5_000
 MAX_BULGE_GUIDES = 5
-MAX_RETURNED_HITS = 250
-MAX_VERIFY_BP = 25_000
+MAX_RETURNED_HITS = 10_000
+MAX_VERIFY_BP = 25_000_000
 MAX_WEB_CHUNKS = 1_000
 MAX_MOCK_SCALE = 0.00005
 MAX_MOCK_GUIDES = 5
@@ -112,12 +112,16 @@ def run_tool(payload: dict) -> dict:
             )
         genome = "\n".join(genome_lines) + "\n"
         guides = "".join(f"{guide_id}\t{sequence}\n" for guide_id, sequence in mock["guides"])
+        truth_columns = ("guide_id", "chrom", "start", "strand", "mm", "db", "rb", "target")
+        truth = "\t".join(truth_columns) + "\n"
+        truth += "".join("\t".join(map(str, row)) + "\n" for row in mock["truth"])
         return {
             "action": action,
             "stats": mock["stats"],
             "planted_sites": len(mock["truth"]),
             "genome_fasta": genome,
             "guides_tsv": guides,
+            "planted_truth_tsv": truth,
         }
 
     if action not in {"inspect", "chunks", "verify", "rank"}:
@@ -141,7 +145,7 @@ def run_tool(payload: dict) -> dict:
         raw_hits = payload.get("hits")
         hit_fields = {"guide_id", "chrom", "start", "strand", "mm", "db", "rb", "target"}
         if not isinstance(raw_hits, list) or len(raw_hits) > MAX_RETURNED_HITS:
-            raise ValueError("Rank up to 250 results from the current browser search.")
+            raise ValueError(f"Rank up to {MAX_RETURNED_HITS:,} results from the current browser search.")
         hits = []
         for row in raw_hits:
             if not isinstance(row, dict) or set(row) != hit_fields:
@@ -163,12 +167,32 @@ def run_tool(payload: dict) -> dict:
     genome_bp = sum(map(len, genome.values()))
     if action == "chunks":
         chunk_size = _positive_int(payload, "chunk_size", 10_000, 1_000_000)
-        guide_len = _positive_int(payload, "guide_len", 20, 25)
+        guide_rows = _read_guide_text(guides_text) if guides_text.strip() else []
+        guide_len = max((len(sequence) for _, sequence in guide_rows), default=20)
+        if not 17 <= guide_len <= 25:
+            raise ValueError("Guide lengths must be from 17 to 25 bases.")
         if sum(math.ceil(len(sequence) / chunk_size) for sequence in genome.values()) > MAX_WEB_CHUNKS:
             raise ValueError(f"Chunk plans are limited to {MAX_WEB_CHUNKS:,} chunks.")
+        overlap = engine.required_overlap(engine.CONFIGS[config_name], guide_len)
+        chunks = []
+        for chrom, sequence in genome.items():
+            for index, (own_start, own_end, read_start, read_end) in enumerate(
+                engine.plan_chunks(len(sequence), chunk_size, overlap), start=1
+            ):
+                chunks.append({
+                    "chrom": chrom,
+                    "chunk": index,
+                    "owned_start": own_start,
+                    "owned_end": own_end,
+                    "read_start": read_start,
+                    "read_end": read_end,
+                    "owned_bp": own_end - own_start,
+                    "read_bp": read_end - read_start,
+                })
         return {
             "action": action,
             "genome_bp": genome_bp,
+            "chunks": chunks,
             "output": engine.format_chunk_plan(
                 [len(sequence) for sequence in genome.values()],
                 chunk_size,
@@ -181,7 +205,8 @@ def run_tool(payload: dict) -> dict:
     if action == "verify":
         guides = _read_guide_text(guides_text)
         config = engine.CONFIGS[config_name]
-        bp_limit = MAX_BULGE_BP if config["db"] or config["rb"] else MAX_VERIFY_BP
+        has_bulges = bool(config["db"] or config["rb"])
+        bp_limit = MAX_BULGE_BP if has_bulges else MAX_VERIFY_BP
         if genome_bp > bp_limit:
             raise ValueError(f"Chunk verification is limited to {bp_limit:,} bp for {config_name}.")
         if len(guides) > MAX_BULGE_GUIDES:
@@ -189,13 +214,22 @@ def run_tool(payload: dict) -> dict:
         chunk_size = _positive_int(payload, "chunk_size", 10_000, 1_000_000)
         if sum(math.ceil(len(sequence) / chunk_size) for sequence in genome.values()) > MAX_WEB_CHUNKS:
             raise ValueError(f"Chunk verification is limited to {MAX_WEB_CHUNKS:,} chunks.")
-        chunked = engine.chunked_search(genome, guides, config, chunk_size)
-        reference = engine.oracle_search(genome, guides, config)
+        if has_bulges:
+            chunked = engine.chunked_search(genome, guides, config, chunk_size)
+            reference = engine.oracle_search(genome, guides, config)
+            comparison = "chunked oracle vs full oracle"
+        else:
+            chunked = engine.chunked_search(
+                genome, guides, config, chunk_size, search_fn=engine.packed_search
+            )
+            reference = engine.packed_search(genome, guides, config)
+            comparison = "chunked packed search vs full packed search"
         chunked_keys = {hit.key() for hit in chunked}
         reference_keys = {hit.key() for hit in reference}
         return {
             "action": action,
             "ok": chunked_keys == reference_keys,
+            "comparison": comparison,
             "chunked_hits": len(chunked_keys),
             "reference_hits": len(reference_keys),
         }
@@ -235,13 +269,16 @@ def analyze(payload: dict) -> dict:
                 f"{config_name} includes bulges and is limited to {bp_limit:,} bp in the web app. "
                 "Choose a mismatch-only configuration for larger inputs."
             )
-        raise ValueError(f"Genome is {genome_bp:,} bp; browser searches are limited to {bp_limit:,} bp.")
     if has_bulges and len(guides) > MAX_BULGE_GUIDES:
         raise ValueError(f"Bulge searches are limited to {MAX_BULGE_GUIDES} guides.")
 
     started = time.perf_counter()
-    search = engine.oracle_search if has_bulges else engine.packed_search
-    hits = search(genome, guides, config)
+    if has_bulges:
+        hits = engine.oracle_search(genome, guides, config)
+    elif genome_bp > bp_limit:
+        hits = engine.chunked_search(genome, guides, config, 1_000_000, search_fn=engine.packed_search)
+    else:
+        hits = engine.packed_search(genome, guides, config)
     elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
 
     contigs = []
@@ -295,8 +332,13 @@ class GeneWeaverHandler(BaseHTTPRequestHandler):
         elif route == "/api/health":
             self._send_json(200, {"ok": True, "app": "GeneWeaver"})
         elif route == "/api/project-data":
-            genome_path = ROOT / "mock_genome" / "genome.fa"
-            guides_path = ROOT / "mock_genome" / "guides.tsv"
+            dataset = parse_qs(urlparse(self.path).query).get("dataset", ["mock"])[0]
+            if dataset == "20m":
+                genome_path = ROOT / "data" / "genome20m.fa"
+                guides_path = ROOT / "mock_genome" / "guides.tsv"
+            else:
+                genome_path = ROOT / "mock_genome" / "genome.fa"
+                guides_path = ROOT / "mock_genome" / "guides.tsv"
             try:
                 genome_text = genome_path.read_text(encoding="utf-8")
                 guides_text = guides_path.read_text(encoding="utf-8")
@@ -321,7 +363,7 @@ class GeneWeaverHandler(BaseHTTPRequestHandler):
         try:
             length = int(self.headers.get("Content-Length", "0"))
             if length < 1 or length > MAX_REQUEST_BYTES:
-                raise ValueError("Request must contain sequence data and be under 2 MB.")
+                raise ValueError(f"Request must contain sequence data and be under {MAX_REQUEST_BYTES:,} bytes.")
             if "application/json" not in self.headers.get("Content-Type", ""):
                 raise ValueError("Send the search request as JSON.")
             payload = json.loads(self.rfile.read(length))

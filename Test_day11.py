@@ -21,7 +21,8 @@ def rnd(rng, n):
 
 
 def small_opts(td, **kw):
-    base = dict(sizes=[20_000, 40_000], guide_counts=[1, 3], runs=2, warmup=1, out_dir=os.path.join(td, "b"))
+    base = dict(sizes=[20_000, 40_000], guide_counts=[1, 3], runs=2, warmup=1,
+                out_dir=os.path.join(td, "b"), backend="emulated")
     base.update(kw)
     return f.benchmark_options(**base)
 
@@ -313,7 +314,7 @@ class DashboardAndCommand(unittest.TestCase):
 
     def test_command_writes_the_report_and_exits_cleanly(self):
         with tempfile.TemporaryDirectory() as td:
-            rc, text = capture(f.main, ["benchmark", "--plain", "--sizes", "20000", "--guide-counts", "1,2", "--runs", "2",
+            rc, text = capture(f.main, ["benchmark", "--backend", "emulated", "--plain", "--sizes", "20000", "--guide-counts", "1,2", "--runs", "2",
                                         "--out-dir", td])
             self.assertEqual(rc, 0, text)
             self.assertIn("verdict NOT MEASURED", text)
@@ -323,7 +324,7 @@ class DashboardAndCommand(unittest.TestCase):
 
     def test_require_target_fails_unless_the_verdict_is_pass(self):
         with tempfile.TemporaryDirectory() as td:
-            rc, text = capture(f.main, ["benchmark", "--plain", "--sizes", "20000", "--guide-counts", "1", "--runs", "1",
+            rc, text = capture(f.main, ["benchmark", "--backend", "emulated", "--plain", "--sizes", "20000", "--guide-counts", "1", "--runs", "1",
                                         "--warmup", "0", "--require-target", "--out-dir", td])
             self.assertEqual(rc, 1)
             self.assertIn("target not demonstrated: verdict NOT MEASURED", text)
@@ -332,7 +333,7 @@ class DashboardAndCommand(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             real = f.gpu_search
             with mock.patch.object(f, "gpu_search", lambda *a, **k: real(*a, **k)[:-1]):
-                rc, _ = capture(f.main, ["benchmark", "--plain", "--sizes", "20000", "--guide-counts", "3", "--runs", "1",
+                rc, _ = capture(f.main, ["benchmark", "--backend", "emulated", "--plain", "--sizes", "20000", "--guide-counts", "3", "--runs", "1",
                                          "--warmup", "0", "--out-dir", td])
             self.assertEqual(rc, 1)
 
@@ -351,7 +352,7 @@ class DashboardAndCommand(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             tty = FakeTTY()
             with contextlib.redirect_stdout(tty):
-                rc = f.main(["benchmark", "--sizes", "20000", "--guide-counts", "1,2", "--runs", "1", "--warmup", "0", "--out-dir", td])
+                rc = f.main(["benchmark", "--backend", "emulated", "--sizes", "20000", "--guide-counts", "1,2", "--runs", "1", "--warmup", "0", "--out-dir", td])
             self.assertEqual(rc, 0)
             self.assertRegex(tty.getvalue(), r"\x1b\[\d+A")
             self.assertIn("verdict NOT MEASURED", tty.getvalue())

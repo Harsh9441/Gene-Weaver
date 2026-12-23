@@ -339,7 +339,7 @@ class NumbaBackend:
 
     def kernels(self, tile):
         if tile not in self._kernels:
-            self._kernels[tile] = make_kernels(_numba_cuda, _numba.int64, tile)
+            self._kernels[tile] = make_kernels(_numba_cuda, np.int64, tile)
         return self._kernels[tile]
 
     def _device(self, sites, guides, cap):
