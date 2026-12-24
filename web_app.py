@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import tempfile
 import time
 from contextlib import redirect_stdout
@@ -14,6 +15,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import fasta as engine
+import web_auth
 
 
 ROOT = Path(__file__).resolve().parent
@@ -312,6 +314,8 @@ class GeneWeaverHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
@@ -319,6 +323,31 @@ class GeneWeaverHandler(BaseHTTPRequestHandler):
     def _send_json(self, status: int, data: dict) -> None:
         body = json.dumps(data).encode("utf-8")
         self._send(status, body, "application/json; charset=utf-8")
+
+    def _require_authenticated_user(self) -> bool:
+        try:
+            config = web_auth.load_auth_config()
+        except web_auth.AuthConfigurationError:
+            logging.exception("GeneWeaver authentication is misconfigured")
+            self._send_json(503, {"error": "Authentication is not configured correctly."})
+            return False
+        if config is None:
+            return True
+
+        authorization = self.headers.get("Authorization", "")
+        scheme, separator, token = authorization.partition(" ")
+        if scheme.lower() != "bearer" or not separator or not token:
+            self._send_json(401, {"error": "Sign in to use this GeneWeaver workflow."})
+            return False
+        try:
+            web_auth.verify_access_token(token, config)
+        except web_auth.AuthenticationError:
+            self._send_json(401, {"error": "Your sign-in has expired. Please sign in again."})
+            return False
+        except web_auth.AuthServiceUnavailable:
+            self._send_json(503, {"error": "Sign-in verification is temporarily unavailable."})
+            return False
+        return True
 
     def do_GET(self) -> None:
         route = urlparse(self.path).path
@@ -329,16 +358,45 @@ class GeneWeaverHandler(BaseHTTPRequestHandler):
                 self._send_json(500, {"error": "The web page file could not be read."})
                 return
             self._send(200, body, "text/html; charset=utf-8")
+        elif route == "/favicon.ico":
+            favicon = (
+                b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">'
+                b'<rect width="64" height="64" rx="14" fill="#10251e"/>'
+                b'<path d="M20 16h7l5 32h-7zm17 0h7l-5 32h-7z" fill="#a7f276"/>'
+                b'</svg>'
+            )
+            self._send(200, favicon, "image/svg+xml")
+        elif route == "/api/auth/config":
+            try:
+                config = web_auth.load_auth_config()
+            except web_auth.AuthConfigurationError:
+                logging.exception("GeneWeaver authentication is misconfigured")
+                self._send_json(503, {"error": "Authentication is not configured correctly."})
+                return
+            self._send_json(200, {
+                "enabled": config is not None,
+                "development_mode": os.environ.get("APP_ENV", "development").strip().lower() == "development",
+                "supabase_url": config.supabase_url if config else "",
+                "anon_key": config.anon_key if config else "",
+                "redirect_url": (
+                    (config.app_base_url or "http://127.0.0.1:8765") if config else ""
+                ),
+            })
         elif route == "/api/health":
             self._send_json(200, {"ok": True, "app": "GeneWeaver"})
         elif route == "/api/project-data":
+            if not self._require_authenticated_user():
+                return
             dataset = parse_qs(urlparse(self.path).query).get("dataset", ["mock"])[0]
             if dataset == "20m":
                 genome_path = ROOT / "data" / "genome20m.fa"
                 guides_path = ROOT / "mock_genome" / "guides.tsv"
-            else:
+            elif dataset == "mock":
                 genome_path = ROOT / "mock_genome" / "genome.fa"
                 guides_path = ROOT / "mock_genome" / "guides.tsv"
+            else:
+                self._send_json(400, {"error": "Choose a supported project dataset."})
+                return
             try:
                 genome_text = genome_path.read_text(encoding="utf-8")
                 guides_text = guides_path.read_text(encoding="utf-8")
@@ -359,6 +417,8 @@ class GeneWeaverHandler(BaseHTTPRequestHandler):
         route = urlparse(self.path).path
         if route not in {"/api/search", "/api/tool"}:
             self._send_json(404, {"error": "Not found."})
+            return
+        if not self._require_authenticated_user():
             return
         try:
             length = int(self.headers.get("Content-Length", "0"))
@@ -382,10 +442,27 @@ class GeneWeaverHandler(BaseHTTPRequestHandler):
 
 
 def main() -> None:
+    from dotenv import load_dotenv
+
+    load_dotenv(ROOT / ".env", override=False)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
-    server = ThreadingHTTPServer(("127.0.0.1", 8765), GeneWeaverHandler)
+    config = web_auth.load_auth_config()
+    host = os.environ.get("HOST", "127.0.0.1")
+    if host not in {"localhost", "127.0.0.1", "::1"} and os.environ.get("APP_ENV", "development").lower() != "production":
+        raise RuntimeError("Binding outside localhost requires APP_ENV=production and configured authentication.")
+    try:
+        port = int(os.environ.get("PORT", "8765"))
+    except ValueError as exc:
+        raise RuntimeError("PORT must be an integer from 1 to 65535.") from exc
+    if not 1 <= port <= 65535:
+        raise RuntimeError("PORT must be an integer from 1 to 65535.")
+    server = ThreadingHTTPServer((host, port), GeneWeaverHandler)
     server.daemon_threads = True
-    print("GeneWeaver is running at http://127.0.0.1:8765")
+    if config and os.environ.get("APP_ENV", "").lower() == "production":
+        print(f"GeneWeaver is running behind the configured HTTPS origin: {config.app_base_url}")
+    else:
+        display_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
+        print(f"GeneWeaver is running at http://{display_host}:{port}")
     print("Press Ctrl+C to stop the server.")
     try:
         server.serve_forever()
