@@ -259,6 +259,17 @@ def test_configured_server_requires_authenticated_api_requests(monkeypatch):
         thread.join()
 
 
+def test_project_inventory_lists_project_owned_data():
+    inventory = web_app._project_inventory()
+
+    assert inventory["counts"]["genome"] >= 2
+    assert inventory["counts"]["guides"] >= 1
+    assert inventory["counts"]["truth"] >= 1
+    assert inventory["counts"]["hits"] >= 1
+    assert inventory["counts"]["benchmark"] >= 1
+    assert any(record["total_hits"] is not None for record in inventory["benchmarks"])
+
+
 def test_local_http_server_serves_page_and_tool_api():
     server = ThreadingHTTPServer(("127.0.0.1", 0), web_app.GeneWeaverHandler)
     thread = Thread(target=server.serve_forever)
@@ -279,6 +290,13 @@ def test_local_http_server_serves_page_and_tool_api():
         assert favicon.status == 200
         assert favicon.headers["Content-Type"] == "image/svg+xml"
         assert b"<svg" in favicon.read()
+
+        connection.request("GET", "/api/project-inventory")
+        inventory_response = connection.getresponse()
+        inventory = json.loads(inventory_response.read())
+        assert inventory_response.status == 200
+        assert inventory["counts"]["genome"] >= 2
+        assert inventory["counts"]["benchmark"] >= 1
 
         payload = json.dumps({"action": "inspect", "genome": GENOME})
         connection.request(

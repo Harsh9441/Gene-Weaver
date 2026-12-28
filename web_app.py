@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, urlparse
 
 import fasta as engine
 import web_auth
+from data_loader import list_project_files
 
 
 ROOT = Path(__file__).resolve().parent
@@ -31,6 +32,66 @@ MAX_WEB_CHUNKS = 1_000
 MAX_MOCK_SCALE = 0.00005
 MAX_MOCK_GUIDES = 5
 MAX_MOCK_CHROMOSOMES = 3
+
+
+def _project_inventory() -> dict:
+    """Summarize project-owned data without exposing virtual-environment files."""
+    categories = {
+        "genome": (
+            ROOT / "mock_genome" / "genome.fa",
+            ROOT / "data" / "genome20m.fa",
+            ROOT / "sample.fasta",
+        ),
+        "guides": (ROOT / "mock_genome" / "guides.tsv", ROOT / "sample_guides.tsv"),
+        "truth": (ROOT / "mock_genome" / "planted_truth.tsv",),
+        "hits": (ROOT / "mock_genome" / "bench_out" / "S-mock.tsv", ROOT / "geneweaver-hits.tsv"),
+        "benchmark": tuple(sorted(
+            p for folder in (ROOT / "results", ROOT / "benchmark_results", ROOT / "gpu_test_results")
+            for p in folder.glob("*.json")
+        )),
+    }
+    standalone = ROOT / "Day5_pure_python_baseline.json"
+    if standalone.exists():
+        categories["benchmark"] += (standalone,)
+
+    entries = []
+    benchmarks = []
+    for category, paths in categories.items():
+        for path in paths:
+            if not path.exists():
+                continue
+            try:
+                size = path.stat().st_size
+                if category == "benchmark":
+                    record = json.loads(path.read_text(encoding="utf-8"))
+                    summary = {
+                        "path": str(path.relative_to(ROOT)).replace("\\", "/"),
+                        "tool": record.get("tool"),
+                        "implementation": record.get("implementation"),
+                        "config": record.get("config"),
+                        "genome_bp": record.get("genome_bp"),
+                        "n_guides": record.get("n_guides"),
+                        "total_hits": record.get("total_hits"),
+                        "median_search_s": record.get("median_search_s"),
+                        "gps": record.get("gps"),
+                        "size": size,
+                    }
+                    benchmarks.append(summary)
+            except (OSError, UnicodeError, json.JSONDecodeError):
+                continue
+            entries.append({
+                "category": category,
+                "path": str(path.relative_to(ROOT)).replace("\\", "/"),
+                "name": path.name,
+                "size": size,
+            })
+
+    return {
+        "root": ROOT.name,
+        "entries": entries,
+        "benchmarks": benchmarks,
+        "counts": {category: sum(1 for entry in entries if entry["category"] == category) for category in categories},
+    }
 
 
 def _text(payload: dict, key: str, required: bool = True) -> str:
@@ -384,6 +445,10 @@ class GeneWeaverHandler(BaseHTTPRequestHandler):
             })
         elif route == "/api/health":
             self._send_json(200, {"ok": True, "app": "GeneWeaver"})
+        elif route == "/api/project-inventory":
+            if not self._require_authenticated_user():
+                return
+            self._send_json(200, _project_inventory())
         elif route == "/api/project-data":
             if not self._require_authenticated_user():
                 return
